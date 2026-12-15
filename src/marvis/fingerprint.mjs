@@ -4,179 +4,53 @@
 // Beacon SDK 按**本次请求的 busInfo** 现算；随机串必 4100404。
 //
 // 实现逐行对齐 magpie-marvis-single 0.1.0（2026-12 实测可用）：
-//   · native 四件套随 Marvis 客户端安装：<安装目录>\Application\<版本>\win32-native\
-//   · 优先级：MARVIS_NATIVE_DIR → 插件 native/ → 自动扫描安装目录（取版本最高）
+//   · native 文件只从插件自己的 native/<平台>/ 目录加载，不扫本机客户端：
+//     - Windows：native/win32/ 的 4 个文件（beacon_napi.node 靠同目录兄弟 DLL 动态加载）
+//     - macOS：native/darwin/ 的 beacon_napi.node + 同目录 BeaconAPI_Base.framework
+//       （其 LC_RPATH 含 @loader_path，framework 必须跟 .node 同目录）
 //   · init(appKey, appVersion) + getUskey("marvis", busInfo) —— 官方签名
-//   · qimei36 从客户端数据/日志里抠真值；clientVersion 也从日志读
 //
 // 额外保留（不影响 Windows 主路径）：
 //   · MARVIS_USKEY_URL 外部出票服务（Docker / 无 native 的场景）
 //   · MARVIS_ALLOW_RANDOM_USKEY=1 时的开发兜底（正式环境会 4100404，默认关闭）
 
 import { randomBytes } from "node:crypto"
-import { execFileSync } from "node:child_process"
 import { createRequire } from "node:module"
-import { existsSync, readFileSync, readdirSync, statSync } from "node:fs"
+import { existsSync, readFileSync } from "node:fs"
 import { dirname, join } from "node:path"
 import { fileURLToPath } from "node:url"
 
 const require = createRequire(import.meta.url)
 const HERE = dirname(fileURLToPath(import.meta.url))
+const IS_MAC = process.platform === "darwin"
 
-/** 四件一起才有用（beacon_napi.node 靠同目录兄弟 DLL 动态加载） */
-export const REQUIRED = ["beacon_napi.node", "qimei.dll", "beacon_sdk.dll", "beacon_wrapper.dll"]
+/** Windows 四件一起才有用（beacon_napi.node 靠同目录兄弟 DLL 动态加载） */
+const REQUIRED_WIN = ["beacon_napi.node", "qimei.dll", "beacon_sdk.dll", "beacon_wrapper.dll"]
+/** macOS 只要 .node + 同目录的 framework（@rpath 走 @loader_path） */
+const REQUIRED_MAC = ["beacon_napi.node", "BeaconAPI_Base.framework/Versions/A/BeaconAPI_Base"]
+export const REQUIRED = IS_MAC ? REQUIRED_MAC : REQUIRED_WIN
 
 /** native SDK 的业务 id（不是 /v3 的 marvis_client） */
 export const USKEY_BUS_ID = process.env.MARVIS_USKEY_BUSID || "marvis"
 
 /** 上游 appKey —— 来自 Marvis 的 resources/.env 的 MARVIS_QIMEI_APPKEY */
-const APP_KEY = process.env.MARVIS_QIMEI_APPKEY || "0WIN06Y06DKV1IUQ"
+const WIN_QIMEI_APPKEY = "0WIN06Y06DKV1IUQ"
+const MAC_QIMEI_APPKEY = "0MAC06Y3ZMNM1MH4"
 
 /** 旧版随机兜底的字节长度；只在开发兜底时使用 */
 export const USKEY_BYTES = 376
 
-const CLIENT_ROOTS = [
-  "D:\\Code\\Editer\\Marvis",
-  "C:\\Program Files\\Tencent\\Marvis",
-  "C:\\Program Files\\Marvis",
-  "C:\\Program Files (x86)\\Tencent\\Marvis",
-  "C:\\Program Files (x86)\\Marvis",
-  "D:\\Program Files\\Tencent\\Marvis",
-  "E:\\Program Files\\Tencent\\Marvis",
-  "F:\\Program Files\\Tencent\\Marvis",
-  join(process.env.LOCALAPPDATA ?? "", "Programs", "Marvis"),
-].filter(Boolean)
+const APP_KEY = process.env.MARVIS_QIMEI_APPKEY || (IS_MAC ? MAC_QIMEI_APPKEY : WIN_QIMEI_APPKEY)
+
+/** 插件内 native 目录：只看插件自己的文件，不扫本机客户端 */
+const NATIVE_ROOT_DIR = join(HERE, "..", "..", "native")
+export const NATIVE_DIR = join(NATIVE_ROOT_DIR, IS_MAC ? "darwin" : "win32")
 
 function hasAll(dir) {
   return REQUIRED.every((name) => existsSync(join(dir, name)))
 }
-
-function newestUnderApplication(root) {
-  const appDir = join(root, "Application")
-  if (!existsSync(appDir)) return null
-  let versions
-  try {
-    versions = readdirSync(appDir, { withFileTypes: true })
-      .filter((e) => e.isDirectory())
-      .map((e) => e.name)
-  } catch {
-    return null
-  }
-  const weight = (name) => name.split(".").map((p) => (/^\d+$/.test(p) ? Number(p) : -1))
-  versions.sort((a, b) => {
-    const l = weight(a)
-    const r = weight(b)
-    for (let i = 0; i < Math.max(l.length, r.length); i += 1) {
-      const d = (r[i] ?? -1) - (l[i] ?? -1)
-      if (d !== 0) return d
-    }
-    return 0
-  })
-  for (const v of versions) {
-    const cand = join(appDir, v, "win32-native")
-    if (hasAll(cand)) return cand
-  }
-  return null
-}
-
-/** `...\Application\<版本>\win32-native` / `...\Application` → 安装根目录 */
-function rootOf(path) {
-  const normalized = String(path ?? "").replace(/[\\/]+$/, "")
-  const lower = normalized.toLowerCase()
-  const idx = lower.lastIndexOf("\\application")
-  if (idx <= 0) return normalized
-  return normalized.slice(0, idx)
-}
-
-let registryRootsCache = null
-
-/** 从卸载项 DisplayIcon 反推安装根目录；静默升级不会改这个路径 */
-function uninstallRoots() {
-  if (registryRootsCache) return registryRootsCache
-  if (process.platform !== "win32") {
-    registryRootsCache = []
-    return registryRootsCache
-  }
-  const keys = [
-    "HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Marvis",
-    "HKLM\\SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Marvis",
-    "HKCU\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Marvis",
-  ]
-  const roots = new Set()
-  for (const key of keys) {
-    try {
-      const out = execFileSync("reg", ["query", key, "/v", "DisplayIcon"], {
-        encoding: "utf8",
-        windowsHide: true,
-        timeout: 3000,
-      })
-      const match = /DisplayIcon\s+REG_SZ\s+(.+)/i.exec(out)
-      if (!match) continue
-      const icon = match[1].trim().replace(/^"|"$/g, "").replace(/,\d+$/, "")
-      const lower = icon.toLowerCase()
-      const idx = lower.lastIndexOf("\\application\\")
-      if (idx > 0) roots.add(icon.slice(0, idx))
-      else roots.add(dirname(icon))
-    } catch {
-      /* 没有这个卸载项就跳过 */
-    }
-  }
-  registryRootsCache = [...roots]
-  return registryRootsCache
-}
-
-/** 把一个提示路径解析成当前最高版本的 win32-native */
-function resolveFromHint(hint) {
-  const value = String(hint ?? "").trim()
-  if (!value) return ""
-  const root = rootOf(value)
-  if (root) {
-    const newest = newestUnderApplication(root)
-    // 显式指向旧版本目录也先看同一 root 下有没有更高版本：
-    // 客户端静默升级后不需要用户改 MARVIS_NATIVE_DIR。
-    if (newest) return newest
-  }
-  if (hasAll(value)) return value
-  return ""
-}
-
-/**
- * 找 native 四件套：
- *   MARVIS_NATIVE_DIR（兼容旧变量）→ MARVIS_CLIENT_ROOT（稳定根）
- *   → 插件 native/ → 注册表卸载项反推的安装根 → 常见路径。
- * 每一层都取同一安装根下**版本最高**的 win32-native。
- */
+/** 只认插件内文件，不再解析别的目录（保留导出给调用方/诊断用） */
 export function resolveNativeDir() {
-  const explicit = String(process.env.MARVIS_NATIVE_DIR || "").trim()
-  if (explicit) {
-    const resolved = resolveFromHint(explicit)
-    if (resolved) return resolved
-  }
-  const clientRoot = String(process.env.MARVIS_CLIENT_ROOT || "").trim()
-  if (clientRoot) {
-    const resolved = resolveFromHint(clientRoot)
-    if (resolved) return resolved
-  }
-  const bundled = join(HERE, "..", "..", "native")
-  if (hasAll(bundled)) return bundled
-  for (const root of uninstallRoots()) {
-    const found = newestUnderApplication(root)
-    if (found) return found
-  }
-  for (const root of CLIENT_ROOTS) {
-    const found = newestUnderApplication(root)
-    if (found) return found
-  }
-  return explicit || bundled
-}
-
-/** live binding：客户端静默升级后旧目录失效时，ensureNativeDir() 会重新解析 */
-export let NATIVE_DIR = resolveNativeDir()
-
-function ensureNativeDir() {
-  if (hasAll(NATIVE_DIR)) return NATIVE_DIR
-  const next = resolveNativeDir()
-  if (next) NATIVE_DIR = next
   return NATIVE_DIR
 }
 
@@ -206,21 +80,17 @@ function warn(message) {
  * @returns {object | null}
  */
 function loadBeacon(appVersion) {
-  const dir = ensureNativeDir()
+  const dir = NATIVE_DIR
   if (beaconTried && beacon && hasAll(dir)) return beacon
-  // 客户端静默升级后旧版本目录会被删：清掉缓存，重新加载新版本。
-  if (beaconTried && !hasAll(dir)) {
-    beacon = null
-    beaconTried = false
-    beaconError = ""
-  }
   if (beaconTried) return beacon
   beaconTried = true
   beaconVersion = String(appVersion || clientVersion())
   try {
     const missing = REQUIRED.filter((n) => !existsSync(join(dir, n)))
     if (missing.length) {
-      beaconError = `缺 ${missing.join(" / ")}（目录 ${dir}）。装好 Marvis 客户端后重载插件即可；自定义安装用 MARVIS_CLIENT_ROOT 指到安装根目录（如 E:\\Program Files\\Tencent\\Marvis），MARVIS_NATIVE_DIR 仍可指到 win32-native。`
+      beaconError = IS_MAC
+        ? `缺 ${missing.join(" / ")}（目录 ${dir}）。插件 native/darwin/ 需要 beacon_napi.node 和同目录的 BeaconAPI_Base.framework。`
+        : `缺 ${missing.join(" / ")}（目录 ${dir}）。插件 native/win32/ 下四个文件要齐全。`
       return null
     }
     const mod = require(join(dir, "beacon_napi.node"))
@@ -318,50 +188,12 @@ export async function getUskey(busInfo, appVersion, account = {}) {
 
   throw new Error(
     `Marvis 设备指纹出票失败：${beaconError || "Beacon 不可用"}。` +
-      `请确认本机装过 Marvis 客户端并登录过（或设置 MARVIS_NATIVE_DIR 指向 win32-native），` +
+      `请确认插件 native/ 下的平台目录文件齐全（Windows: native/win32/，macOS: native/darwin/），` +
       `Docker 场景可设置 MARVIS_USKEY_URL。`,
   )
 }
 
-/** Marvis 客户端数据目录候选 */
-function clientRoots() {
-  const bases = [process.env.APPDATA, process.env.LOCALAPPDATA, process.env.TEMP].filter(Boolean)
-  return bases.flatMap((b) => [join(String(b), "Tencent", "Marvis"), join(String(b), "Marvis")])
-}
-
-const QIMEI_RX = /qimei36\W{0,3}([0-9a-f]{36,40})\b/i
-const SKIP_DIR = /(Cache|GPUCache|Code Cache|Crashpad|node_modules)/i
-const MAX_FILE = 16 * 1024 * 1024
-
-function scanForQimei(dir, depth) {
-  if (depth > 5) return ""
-  let entries
-  try {
-    entries = readdirSync(dir, { withFileTypes: true })
-  } catch {
-    return ""
-  }
-  for (const e of entries) {
-    const full = join(dir, e.name)
-    if (e.isDirectory()) {
-      if (SKIP_DIR.test(e.name)) continue
-      const hit = scanForQimei(full, depth + 1)
-      if (hit) return hit
-      continue
-    }
-    if (!/\.(log|txt|json)$/i.test(e.name)) continue
-    try {
-      if (statSync(full).size > MAX_FILE) continue
-      const m = QIMEI_RX.exec(readFileSync(full, "utf8"))
-      if (m) return m[1]
-    } catch {
-      /* skip */
-    }
-  }
-  return ""
-}
-
-/** 设备 qimei36：MARVIS_QIMEI36 → native/qimei36.txt → 客户端数据 → Beacon.getQimei() */
+/** 设备 qimei36：MARVIS_QIMEI36 → 插件 native/qimei36.txt → Beacon.getQimei() */
 export function qimei36Of() {
   const env = String(process.env.MARVIS_QIMEI36 || "").trim()
   if (/^[0-9a-f]{36,40}$/i.test(env)) return env.toLowerCase()
@@ -377,15 +209,6 @@ export function qimei36Of() {
       }
     } catch {
       /* 文件不存在就继续 */
-    }
-  }
-
-  for (const root of clientRoots()) {
-    if (!existsSync(root)) continue
-    const found = scanForQimei(root, 0)
-    if (found) {
-      qimeiCache = found
-      return found
     }
   }
 
@@ -411,22 +234,7 @@ export const qimei36 = qimei36Of
 export function clientVersion() {
   const env = String(process.env.MARVIS_CLIENT_VERSION || "").trim()
   if (env) return env
-  const candidates = [
-    join(String(process.env.TEMP || ""), "Tencent", "Marvis", "logs", "MarvisHost.log"),
-    join(String(process.env.APPDATA || ""), "Tencent", "Marvis", "logs", "MarvisHost.log"),
-    join(String(process.env.LOCALAPPDATA || ""), "Tencent", "Marvis", "logs", "MarvisHost.log"),
-  ]
-  for (const logPath of candidates) {
-    try {
-      if (!existsSync(logPath)) continue
-      const text = readFileSync(logPath, "utf8")
-      const all = [...text.matchAll(/clientVersion":"([0-9][0-9.]{2,})"/g)]
-      if (all.length) return all[all.length - 1][1]
-    } catch {
-      /* 读不了就换下一个 */
-    }
-  }
-  return "1.60.3700.78"
+  return IS_MAC ? "1.60.3111" : "1.60.3700.78"
 }
 
 /** 本地随机 uskey —— 只用于开发兜底（正式环境必 4100404） */
@@ -460,7 +268,7 @@ export function fingerprintStatus() {
 
 /** 给用户看的说明 */
 export function fingerprintHint() {
-  if (usingNativeFingerprint()) return "使用本机 Marvis 客户端的 Beacon SDK 现签设备指纹"
+  if (usingNativeFingerprint()) return "使用插件内置的 Marvis Beacon SDK 现签设备指纹"
   if (uskeyUrl()) return "使用外部出票服务（MARVIS_USKEY_URL / native/uskey-url.txt）"
   return "未配置真实出票：随机 uskey 会被上游 4100404 拦截"
 }
