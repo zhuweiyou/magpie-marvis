@@ -1,0 +1,31 @@
+{
+  "name": "@zhuweiyou/magpie-marvis-darwin-arm64",
+  "version": "1.60.3111",
+  "description": "Tencent Marvis native files for macOS arm64 (Marvis client 1.60.3111)",
+  "license": "MIT",
+  "os": [
+    "darwin"
+  ],
+  "cpu": [
+    "arm64"
+  ],
+  "files": [
+    "beacon_napi.node",
+    "BeaconAPI_Base.framework",
+    "libbeacon_wrapper.dylib",
+    "qimei_napi.node",
+    "README.md"
+  ],
+  "preferUnplugged": true,
+  "publishConfig": {
+    "access": "public"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/zhuweiyou/magpie-marvis"
+  },
+  "homepage": "https://github.com/zhuweiyou/magpie-marvis",
+  "bugs": {
+    "url": "https://github.com/zhuweiyou/magpie-marvis/issues"
+  }
+}

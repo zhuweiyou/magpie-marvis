@@ -1,0 +1,22 @@
+lockfileVersion: '9.0'
+
+settings:
+  autoInstallPeers: true
+  excludeLinksFromLockfile: false
+
+importers:
+
+  .: {}
+
+  packages/magpie-marvis:
+    optionalDependencies:
+      '@zhuweiyou/magpie-marvis-darwin-arm64':
+        specifier: workspace:*
+        version: link:../magpie-marvis-darwin-arm64
+      '@zhuweiyou/magpie-marvis-win32-x64':
+        specifier: workspace:*
+        version: link:../magpie-marvis-win32-x64
+
+  packages/magpie-marvis-darwin-arm64: {}
+
+  packages/magpie-marvis-win32-x64: {}

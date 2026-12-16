@@ -4,9 +4,9 @@
 // Beacon SDK 按**本次请求的 busInfo** 现算；随机串必 4100404。
 //
 // 实现逐行对齐 magpie-marvis-single 0.1.0（2026-12 实测可用）：
-//   · native 文件只从插件自己的 native/<平台>/ 目录加载，不扫本机客户端：
-//     - Windows：native/win32/ 的 4 个文件（beacon_napi.node 靠同目录兄弟 DLL 动态加载）
-//     - macOS：native/darwin/ 的 beacon_napi.node + 同目录 BeaconAPI_Base.framework
+//   · native 文件来自各自的平台包（optionalDependencies，npm 按 os/cpu 自动选一个）：
+//     - @zhuweiyou/magpie-marvis-win32-x64：4 个文件（beacon_napi.node 靠同目录兄弟 DLL 动态加载）
+//     - @zhuweiyou/magpie-marvis-darwin-arm64：beacon_napi.node + 同目录 BeaconAPI_Base.framework
 //       （其 LC_RPATH 含 @loader_path，framework 必须跟 .node 同目录）
 //   · init(appKey, appVersion) + getUskey("marvis", busInfo) —— 官方签名
 //
@@ -42,9 +42,27 @@ export const USKEY_BYTES = 376
 
 const APP_KEY = process.env.MARVIS_QIMEI_APPKEY || (IS_MAC ? MAC_QIMEI_APPKEY : WIN_QIMEI_APPKEY)
 
-/** 插件内 native 目录：只看插件自己的文件，不扫本机客户端 */
-const NATIVE_ROOT_DIR = join(HERE, "..", "..", "native")
-export const NATIVE_DIR = join(NATIVE_ROOT_DIR, IS_MAC ? "darwin" : "win32")
+/** 平台包名（npm optionalDependencies 按 os/cpu 只装当前平台那个） */
+export function platformPackageName(platform = process.platform, arch = process.arch) {
+  if (platform === "win32" && arch === "x64") return "@zhuweiyou/magpie-marvis-win32-x64"
+  if (platform === "darwin" && arch === "arm64") return "@zhuweiyou/magpie-marvis-darwin-arm64"
+  return null
+}
+
+/** 平台包目录：先按包名解析，再退回 repo 的 packages 布局（本地联调） */
+function platformNativeDir(platform = process.platform, arch = process.arch) {
+  const pkg = platformPackageName(platform, arch)
+  if (pkg) {
+    try {
+      return dirname(require.resolve(`${pkg}/package.json`))
+    } catch {
+      /* 没装平台包：试 repo 布局 */
+    }
+  }
+  return join(HERE, "..", "..", "..", `magpie-marvis-${platform}-${arch}`)
+}
+
+export const NATIVE_DIR = platformNativeDir()
 
 function hasAll(dir) {
   return REQUIRED.every((name) => existsSync(join(dir, name)))
@@ -74,7 +92,7 @@ function warn(message) {
  *
  * ⚠ 真实签名是 `init(appKey, appVersion)`，不是 `init({ appKey, appVersion })`；
  *   `getUskey` 的第二参是 **busInfo 字符串**，不是 `{ reqScene, taskType }`。
- *   旧实现两处都传错，所以即使放了 native/ 也拿不到与请求上下文绑定的票。
+ *   旧实现两处都传错，所以即使放了平台文件也拿不到与请求上下文绑定的票。
  *
  * @param {string} appVersion
  * @returns {object | null}
@@ -88,9 +106,7 @@ function loadBeacon(appVersion) {
   try {
     const missing = REQUIRED.filter((n) => !existsSync(join(dir, n)))
     if (missing.length) {
-      beaconError = IS_MAC
-        ? `缺 ${missing.join(" / ")}（目录 ${dir}）。插件 native/darwin/ 需要 beacon_napi.node 和同目录的 BeaconAPI_Base.framework。`
-        : `缺 ${missing.join(" / ")}（目录 ${dir}）。插件 native/win32/ 下四个文件要齐全。`
+      beaconError = `缺 ${missing.join(" / ")}（目录 ${dir}）。请确认已安装平台包 ${platformPackageName() ?? "(当前平台无匹配包)"}。`
       return null
     }
     const mod = require(join(dir, "beacon_napi.node"))
@@ -107,7 +123,7 @@ function loadBeacon(appVersion) {
   }
 }
 
-/** 外部出票服务地址：环境变量优先，其次插件 native/uskey-url.txt */
+/** 外部出票服务地址：环境变量优先，其次平台包目录 uskey-url.txt */
 function uskeyUrl() {
   const env = String(process.env.MARVIS_USKEY_URL || "").trim()
   if (env) return env
@@ -188,12 +204,12 @@ export async function getUskey(busInfo, appVersion, account = {}) {
 
   throw new Error(
     `Marvis 设备指纹出票失败：${beaconError || "Beacon 不可用"}。` +
-      `请确认插件 native/ 下的平台目录文件齐全（Windows: native/win32/，macOS: native/darwin/），` +
+    `请确认已安装对应的平台包（@zhuweiyou/magpie-marvis-win32-x64 / @zhuweiyou/magpie-marvis-darwin-arm64），` +
       `Docker 场景可设置 MARVIS_USKEY_URL。`,
   )
 }
 
-/** 设备 qimei36：MARVIS_QIMEI36 → 插件 native/qimei36.txt → Beacon.getQimei() */
+/** 设备 qimei36：MARVIS_QIMEI36 → 平台包目录 qimei36.txt → Beacon.getQimei() */
 export function qimei36Of() {
   const env = String(process.env.MARVIS_QIMEI36 || "").trim()
   if (/^[0-9a-f]{36,40}$/i.test(env)) return env.toLowerCase()
@@ -269,6 +285,6 @@ export function fingerprintStatus() {
 /** 给用户看的说明 */
 export function fingerprintHint() {
   if (usingNativeFingerprint()) return "使用插件内置的 Marvis Beacon SDK 现签设备指纹"
-  if (uskeyUrl()) return "使用外部出票服务（MARVIS_USKEY_URL / native/uskey-url.txt）"
+  if (uskeyUrl()) return "使用外部出票服务（MARVIS_USKEY_URL / 平台包 uskey-url.txt）"
   return "未配置真实出票：随机 uskey 会被上游 4100404 拦截"
 }
