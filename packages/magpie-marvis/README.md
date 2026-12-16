@@ -44,6 +44,7 @@ magpie provider on marvis
 
 ## 常见问题
 
+- **图片识别有问题**：默认视觉模型是 `marvis/HY-Vision-2.0-instruct`；如果识别不准或识别不了，请在供应商设置中指定其它视觉模型。
 - **`503 header_unavailable`**：确认已装对应平台包（`@zhuweiyou/magpie-marvis-win32-x64` / `@zhuweiyou/magpie-marvis-darwin-arm64`）。
 - **`403 risk_blocked`（4100404）**：上游风控拦截，不是登录失效。先停用等待冷却，不要连续重试。
 - **登录过期**：重新走一遍「添加账号」的登录方式。
