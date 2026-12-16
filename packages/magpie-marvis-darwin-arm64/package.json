@@ -1,6 +1,6 @@
 {
   "name": "@zhuweiyou/magpie-marvis-darwin-arm64",
-  "version": "1.60.3111",
+  "version": "1.60.3112",
   "description": "Tencent Marvis native files for macOS arm64 (Marvis client 1.60.3111)",
   "license": "MIT",
   "os": [
