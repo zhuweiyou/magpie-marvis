@@ -36,15 +36,6 @@
     "panels": [
       {
         "slot": "provider",
-        "title": "视觉模型 Vision model",
-        "titles": {
-          "zh": "视觉模型",
-          "en": "Vision model"
-        },
-        "file": "panel/vision.html"
-      },
-      {
-        "slot": "provider",
         "title": "首行文本 First line text",
         "titles": {
           "zh": "首行文本",
