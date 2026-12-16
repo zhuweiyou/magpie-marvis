@@ -298,7 +298,6 @@ async function describeImage(imageUrl, { modelId, account, incomingAuth, gateway
   const body = {
     model: slot || modelId,
     stream: true,
-    max_tokens: 1200,
     messages: [
       {
         role: "user",
