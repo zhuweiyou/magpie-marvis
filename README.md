@@ -1,14 +1,23 @@
-# magpie-marvis
+# 腾讯 Marvis · magpie 供应商插件
 
-pnpm workspace：
+把腾讯 Marvis 的模型接进 magpie 的供应商插件。非官方插件，与腾讯公司无关。
 
-- `packages/magpie-marvis` — 主包，npm：`@zhuweiyou/magpie-marvis`
-- `packages/magpie-marvis-win32-x64` — Windows x64 平台包
-- `packages/magpie-marvis-darwin-arm64` — macOS arm64 平台包
+## 安装
 
-主包的 `optionalDependencies` 指向两个平台包，npm 按 os/cpu 只安装当前平台的那个；两个平台包的版本固定为对应 Marvis 客户端的版本号。
+> ⚠ 不要直接填 GitHub 仓库地址来安装插件——本仓库是 pnpm workspace，仓库根不是插件包，这样装不了。请填 npm 包名。
 
-## 发版
+在 magpie 设置 → 插件 → 添加插件 里填：
 
-- 主包 `@zhuweiyou/magpie-marvis`：GitHub Actions → Release → Run workflow，选 `patch` / `minor` / `major`。workflow 自动 bump 版本、提交 main、打 tag、建 GitHub Release、发布 npm。
-- 平台包 `@zhuweiyou/magpie-marvis-win32-x64`（1.60.3700）、`@zhuweiyou/magpie-marvis-darwin-arm64`（1.60.3111）版本固定，不进自动化，需要时手动 `npm publish --access public`。
+```
+@zhuweiyou/magpie-marvis
+```
+
+或命令行：
+
+```bash
+magpie plugin add @zhuweiyou/magpie-marvis
+```
+
+装好后到 设置 → 供应商，启用 **腾讯 Marvis TENCENT**，点 **添加账号** 用 QQ / 微信登录。
+
+完整说明见 [packages/magpie-marvis/README.md](./packages/magpie-marvis/README.md)。

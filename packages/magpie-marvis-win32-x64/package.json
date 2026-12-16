@@ -13,7 +13,8 @@
     "beacon_napi.node",
     "beacon_sdk.dll",
     "beacon_wrapper.dll",
-    "qimei.dll"
+    "qimei.dll",
+    "README.md"
   ],
   "preferUnplugged": true,
   "publishConfig": {
