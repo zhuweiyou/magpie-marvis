@@ -1,6 +1,6 @@
 {
   "name": "@zhuweiyou/magpie-marvis-fallback",
-  "version": "0.7.0",
+  "version": "0.8.0",
   "description": "Tencent Marvis pure-JS device fingerprint fallback (uskey + qimei36) for @zhuweiyou/magpie-marvis on platforms without a native platform package",
   "type": "module",
   "main": "./index.mjs",
