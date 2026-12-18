@@ -13,13 +13,6 @@ importers:
       '@zhuweiyou/magpie-marvis-fallback':
         specifier: workspace:*
         version: link:../magpie-marvis-fallback
-    optionalDependencies:
-      '@zhuweiyou/magpie-marvis-darwin-arm64':
-        specifier: workspace:*
-        version: link:../magpie-marvis-darwin-arm64
-      '@zhuweiyou/magpie-marvis-win32-x64':
-        specifier: workspace:*
-        version: link:../magpie-marvis-win32-x64
 
   packages/magpie-marvis-darwin-arm64: {}
 

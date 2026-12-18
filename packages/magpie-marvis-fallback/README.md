@@ -2,10 +2,9 @@
 
 `@zhuweiyou/magpie-marvis` 的**纯 JS 设备指纹兜底包**。
 
-主包在两个已有原生平台上走原生平台包（Windows x64 → `@zhuweiyou/magpie-marvis-win32-x64`，
-macOS Apple Silicon → `@zhuweiyou/magpie-marvis-darwin-arm64`）。**其他平台（Linux 等）
-没有原生平台包，自动走本包**：不需要 `beacon_napi.node` / DLL，`uskey` 和 `qimei36` 都由纯 JS
-算法算出来。
+**本版主包固定走本包的纯 JS 算法出票（所有平台）**：不需要 `beacon_napi.node` / DLL，`uskey`
+和 `qimei36` 都由纯 JS 算法算出来。旧版本使用的两个原生平台包暂时保留，但主包已不再依赖，
+本版也不再使用。
 
 ## 主包怎么用它
 

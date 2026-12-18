@@ -3,16 +3,10 @@
 // 2026-11-17 之后，/v1/chat/completions 会校验 MarvisExt.uskey 是否由官方
 // Beacon SDK 按**本次请求的 busInfo** 现算；随机串必 4100404。
 //
-// 出票优先级：
-//   1. 原生平台包（optionalDependencies，npm 按 os/cpu 自动选一个）：
-//      - @zhuweiyou/magpie-marvis-win32-x64：4 个文件（beacon_napi.node 靠同目录兄弟 DLL 动态加载）
-//      - @zhuweiyou/magpie-marvis-darwin-arm64：beacon_napi.node + 同目录 BeaconAPI_Base.framework
-//        （其 LC_RPATH 含 @loader_path，framework 必须跟 .node 同目录）
-//      init(appKey, appVersion) + getUskey("marvis", busInfo) —— 官方签名
-//   2. MARVIS_USKEY_URL 外部出票服务
-//   3. 纯 JS 兜底包 @zhuweiyou/magpie-marvis-fallback：其他平台（Linux 等）没有原生
-//      平台包时走它 —— 纯 JS mintUskey + qimei36 申请，不依赖 native
-//   4. MARVIS_ALLOW_RANDOM_USKEY=1 时的开发兜底（正式环境会 4100404，默认关闭）
+// 出票方式：本版固定走纯 JS 算法（@zhuweiyou/magpie-marvis-fallback）：
+//   · 纯 JS mintUskey + qimei36 申请，不依赖 native
+//   · 两个原生平台包暂时保留（仓库里还在），但本版不依赖、不启用
+//   · MARVIS_ALLOW_RANDOM_USKEY=1 时的开发兜底（正式环境会 4100404，默认关闭）
 
 import { randomBytes } from "node:crypto"
 import { createRequire } from "node:module"
@@ -43,7 +37,7 @@ export const USKEY_BYTES = 376
 
 const APP_KEY = process.env.MARVIS_QIMEI_APPKEY || (IS_MAC ? MAC_QIMEI_APPKEY : WIN_QIMEI_APPKEY)
 
-/** 平台包名（npm optionalDependencies 按 os/cpu 只装当前平台那个） */
+/** 旧版原生平台包名（本版已不再依赖） */
 export function platformPackageName(platform = process.platform, arch = process.arch) {
   if (platform === "win32" && arch === "x64") return "@zhuweiyou/magpie-marvis-win32-x64"
   if (platform === "darwin" && arch === "arm64") return "@zhuweiyou/magpie-marvis-darwin-arm64"
@@ -292,50 +286,20 @@ export async function getUskey(busInfo, appVersion, account = {}) {
   if (!busInfo) throw new Error("getUskey 需要 busInfo")
   lastUskeySource = ""
 
-  const common = {
-    guid: String(account.guid ?? ""),
-    login_openid: String(account.login_openid ?? ""),
-    login_type: String(account.login_type ?? "6"),
-  }
-  const mod = loadBeacon(appVersion)
-  if (mod && typeof mod.getUskey === "function") {
-    try {
-      const ticket = String(mod.getUskey(USKEY_BUS_ID, busInfo) ?? "").trim()
-      if (ticket && ticket !== "null") {
-        lastUskeySource = "native"
-        return ticket
-      }
-      beaconError = beaconError || "getUskey 返回空"
-    } catch (err) {
-      beaconError = `getUskey 失败：${err?.message ?? err}`
-    }
-  }
-
-  const external = await externalUskey(common, busInfo)
-  if (external) {
-    lastUskeySource = "external"
-    return external
-  }
-
   try {
     const ticket = await fallbackUskey(busInfo, account)
     if (ticket) return ticket
   } catch (err) {
-    fallbackError = `纯 JS 兜底出票失败：${err?.message ?? err}`
+    fallbackError = `纯 JS 算法出票失败：${err?.message ?? err}`
     warn(fallbackError)
   }
 
   if (process.env.MARVIS_ALLOW_RANDOM_USKEY === "1") {
-    warn(`没有可用的 Beacon 出票（${beaconError || "native 不可用"}），使用随机 uskey；上游会 4100404。`)
+    warn(`纯 JS 算法出票失败，使用随机 uskey；上游会 4100404。`)
     return localUskey()
   }
 
-  throw new Error(
-    `Marvis 设备指纹出票失败：${beaconError || "Beacon 不可用"}。` +
-      `请确认已安装对应的平台包（@zhuweiyou/magpie-marvis-win32-x64 / @zhuweiyou/magpie-marvis-darwin-arm64），` +
-      `其他平台请确认已安装纯 JS 兜底包（${FALLBACK_PACKAGE}）${fallbackError ? `：${fallbackError}` : ""}。` +
-      `Docker 场景可设置 MARVIS_USKEY_URL。`,
-  )
+  throw new Error(`Marvis 设备指纹出票失败（纯 JS 算法）：${fallbackError || "未知原因"}。`)
 }
 
 /** 设备 qimei36：MARVIS_QIMEI36 → 平台包目录 qimei36.txt → Beacon.getQimei() → 兜底包缓存 */
@@ -398,9 +362,9 @@ export function syntheticUskey() {
   return localUskey()
 }
 
-/** 当前是否在用官方 Beacon SDK 签指纹（诊断用） */
+/** 本版固定走纯 JS 算法，不再用官方 Beacon SDK（诊断用，恒 false） */
 export function usingNativeFingerprint() {
-  return loadBeacon(clientVersion()) !== null
+  return false
 }
 
 export function usingFallbackFingerprint() {
@@ -419,14 +383,11 @@ export function fingerprintStatus() {
     fallbackError,
     qimei36: qimei ? `${qimei.slice(0, 6)}…` : "",
     qimei36Length: qimei.length,
-    backend: lastUskeySource || (native ? "native" : uskeyUrl() ? "external" : "random"),
+    backend: lastUskeySource || "fallback",
   }
 }
 
 /** 给用户看的说明 */
 export function fingerprintHint() {
-  if (usingNativeFingerprint()) return "使用插件内置的 Marvis Beacon SDK 现签设备指纹"
-  if (fallbackActive) return "使用纯 JS 兜底包现签设备指纹"
-  if (uskeyUrl()) return "使用外部出票服务（MARVIS_USKEY_URL / 平台包 uskey-url.txt）"
-  return "未配置真实出票：随机 uskey 会被上游 4100404 拦截"
+  return "本版固定使用纯 JS 算法现签设备指纹"
 }

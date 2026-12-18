@@ -63,10 +63,6 @@
   "bugs": {
     "url": "https://github.com/zhuweiyou/magpie-marvis/issues"
   },
-  "optionalDependencies": {
-    "@zhuweiyou/magpie-marvis-win32-x64": "workspace:*",
-    "@zhuweiyou/magpie-marvis-darwin-arm64": "workspace:*"
-  },
   "publishConfig": {
     "access": "public"
   },
