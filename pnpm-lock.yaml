@@ -9,6 +9,10 @@ importers:
   .: {}
 
   packages/magpie-marvis:
+    dependencies:
+      '@zhuweiyou/magpie-marvis-fallback':
+        specifier: workspace:*
+        version: link:../magpie-marvis-fallback
     optionalDependencies:
       '@zhuweiyou/magpie-marvis-darwin-arm64':
         specifier: workspace:*
@@ -18,5 +22,7 @@ importers:
         version: link:../magpie-marvis-win32-x64
 
   packages/magpie-marvis-darwin-arm64: {}
+
+  packages/magpie-marvis-fallback: {}
 
   packages/magpie-marvis-win32-x64: {}

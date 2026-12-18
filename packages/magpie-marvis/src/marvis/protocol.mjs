@@ -1,7 +1,6 @@
 // Marvis 上游协议 —— 请求头与签名
 //
-// ⚠ 本文件的请求形状**逐字段对齐 magpie-marvis-single 0.1.0 的实测可用版本**
-//   （2026-12 直打上游验证）：
+// ⚠ 本文件的请求形状按 2026-12 直打上游的实测版本固定：
 //     · Marvis-Scene = chat（不是 agent_chat / preload_summary）
 //     · Ual-Access-Login-Type = 6（客户端登录态；账号自己的 loginType 可覆盖）
 //     · Ual-Access-MarvisExt 只放 8 个键，字母序、紧凑 JSON：
@@ -84,7 +83,7 @@ export async function marvisExt(acct, identity) {
     guid: acct?.guid ?? "",
     nonce: identity.nonce,
     originOpenID: acct?.openid ?? "",
-    qimei36: qimei36Of(),
+    qimei36: qimei36Of(acct?.openid ?? ""),
     reqScene: 1,
     uskey,
   })
