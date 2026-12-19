@@ -2,9 +2,9 @@ import test from "node:test"
 import assert from "node:assert/strict"
 import { createHash } from "node:crypto"
 
-import { encodeHeader, encodeDevicePayload, encodeInnerFrame, FALLBACK_INNER_KEY } from "../src/qimei-wire.mjs"
-import { computeSignature, chacha20 } from "../src/qimei-sign.mjs"
-import { serializeMap } from "../src/qimei-packet.mjs"
+import { encodeHeader, encodeDevicePayload, encodeInnerFrame, FALLBACK_INNER_KEY } from "../src/device-fingerprint/qimei-wire.mjs"
+import { computeSignature, chacha20 } from "../src/device-fingerprint/qimei-sign.mjs"
+import { serializeMap } from "../src/device-fingerprint/qimei-packet.mjs"
 
 const sha = (buf) => createHash("sha256").update(buf).digest("hex").slice(0, 16)
 

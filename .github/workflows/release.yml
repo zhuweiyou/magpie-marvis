@@ -33,21 +33,18 @@ jobs:
           ref: main
           fetch-depth: 0
 
-      - name: Setup pnpm
-        uses: pnpm/action-setup@v4
-
       - name: Setup Node
         uses: actions/setup-node@v4
         with:
           node-version: 24
           registry-url: https://registry.npmjs.org
-          cache: pnpm
+          cache: npm
 
       - name: Install dependencies
-        run: pnpm install --frozen-lockfile
+        run: npm ci
 
       - name: Test
-        run: pnpm test
+        run: npm test
 
       - name: Resolve next version
         id: version
@@ -81,10 +78,10 @@ jobs:
           SEMVER: ${{ steps.version.outputs.semver }}
         run: |
           set -euo pipefail
-          node -e "const fs=require('fs');for(const p of ['packages/magpie-marvis/package.json','packages/magpie-marvis-fallback/package.json']){const j=JSON.parse(fs.readFileSync(p,'utf8'));j.version=process.env.SEMVER;fs.writeFileSync(p,JSON.stringify(j,null,2)+'\n')}"
+          node -e "const fs=require('fs');const p='package.json';const j=JSON.parse(fs.readFileSync(p,'utf8'));j.version=process.env.SEMVER;fs.writeFileSync(p,JSON.stringify(j,null,2)+'\n')"
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add packages/magpie-marvis/package.json packages/magpie-marvis-fallback/package.json
+          git add package.json
           git commit -m "chore(release): ${{ steps.version.outputs.tag }}"
           git push origin HEAD:main
 
@@ -101,12 +98,7 @@ jobs:
           TAG: ${{ steps.version.outputs.tag }}
         run: gh release create "$TAG" --title "$TAG" --generate-notes
 
-      - name: Publish fallback package to npm
+      - name: Publish package to npm
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-        run: pnpm --filter @zhuweiyou/magpie-marvis-fallback publish --no-git-checks --provenance
-
-      - name: Publish main package to npm
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-        run: pnpm --filter @zhuweiyou/magpie-marvis publish --no-git-checks --provenance
+        run: npm publish --provenance

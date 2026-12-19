@@ -1,8 +1,8 @@
 import { createHash } from "node:crypto"
 import { readFileSync } from "node:fs"
 
-export { mintUskey, buildTlv, buildStream, buildPayload, selftest } from "./src/local-uskey.mjs"
-export { generateQimei, generateQimeiSync } from "./src/qimei-client.mjs"
+export { mintUskey, buildTlv, buildStream, buildPayload, selftest } from "./local-uskey.mjs"
+export { generateQimei, generateQimeiSync } from "./qimei-client.mjs"
 
 export function macForOpenid(openid) {
   const digest = createHash("sha256").update("marvis-local-mac:" + openid).digest()
@@ -16,7 +16,7 @@ let defaultConfig
 export function qimeiConfig() {
   if (defaultConfig !== undefined) return defaultConfig
   try {
-    defaultConfig = JSON.parse(readFileSync(new URL("./src/qimei-default.json", import.meta.url), "utf8"))
+    defaultConfig = JSON.parse(readFileSync(new URL("./qimei-default.json", import.meta.url), "utf8"))
   } catch {
     defaultConfig = null
   }

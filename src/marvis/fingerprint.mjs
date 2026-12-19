@@ -3,9 +3,9 @@
 // 2026-11-17 之后，/v1/chat/completions 会校验 MarvisExt.uskey 是否由官方
 // Beacon SDK 按**本次请求的 busInfo** 现算；随机串必 4100404。
 //
-// 出票方式：本版固定走纯 JS 算法（@zhuweiyou/magpie-marvis-fallback）：
+// 出票方式：本版固定走纯 JS 算法（src/device-fingerprint/）：
 //   · 纯 JS mintUskey + qimei36 申请，不依赖 native
-//   · 两个原生平台包暂时保留（仓库里还在），但本版不依赖、不启用
+//   · 原生平台包已从仓库移除，本版不依赖、不启用
 //   · MARVIS_ALLOW_RANDOM_USKEY=1 时的开发兜底（正式环境会 4100404，默认关闭）
 
 import { randomBytes } from "node:crypto"
@@ -44,12 +44,12 @@ export function platformPackageName(platform = process.platform, arch = process.
   return null
 }
 
-/** 纯 JS 兜底包：不是上面两个原生平台的，都走这个包 */
-export const FALLBACK_PACKAGE = "@zhuweiyou/magpie-marvis-fallback"
+/** 内置纯 JS 设备指纹实现：不是上面两个原生平台的，都走这个模块 */
+export const FALLBACK_MODULE = new URL("../device-fingerprint/index.mjs", import.meta.url).href
 
 /** 当前平台该走的兜底包名（两个原生平台返回 null） */
 export function platformFallbackName(platform = process.platform, arch = process.arch) {
-  return platformPackageName(platform, arch) ? null : FALLBACK_PACKAGE
+  return platformPackageName(platform, arch) ? null : FALLBACK_MODULE
 }
 
 /** 平台包目录：先按包名解析，再退回 repo 的 packages 布局（本地联调） */
@@ -82,7 +82,7 @@ let beaconVersion = ""
 let qimeiCache = ""
 let externalQimei = ""
 
-/** 纯 JS 兜底包（@zhuweiyou/magpie-marvis-fallback）是普通 dependency，动态加载 */
+/** 内置纯 JS 设备指纹实现，动态加载 */
 let fallback = null
 let fallbackTried = false
 let fallbackError = ""
@@ -102,7 +102,7 @@ async function loadFallback() {
   if (fallbackTried) return fallback
   fallbackTried = true
   try {
-    fallback = await import(FALLBACK_PACKAGE)
+    fallback = await import(FALLBACK_MODULE)
     return fallback
   } catch (err) {
     fallbackError = `兜底包加载失败：${err?.name ?? "Error"}: ${err?.message ?? err}`

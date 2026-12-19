@@ -4,15 +4,15 @@ import { mkdtempSync, writeFileSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 
-import { platformPackageName, platformFallbackName, FALLBACK_PACKAGE } from "../src/marvis/fingerprint.mjs"
+import { platformPackageName, platformFallbackName, FALLBACK_MODULE } from "../src/marvis/fingerprint.mjs"
 
 test("平台包解析：两个原生平台 + 其他平台走兜底包", () => {
   assert.equal(platformPackageName("win32", "x64"), "@zhuweiyou/magpie-marvis-win32-x64")
   assert.equal(platformPackageName("darwin", "arm64"), "@zhuweiyou/magpie-marvis-darwin-arm64")
   assert.equal(platformPackageName("linux", "x64"), null)
-  assert.equal(platformFallbackName("linux", "x64"), FALLBACK_PACKAGE)
-  assert.equal(platformFallbackName("darwin", "x64"), FALLBACK_PACKAGE)
-  assert.equal(platformFallbackName("win32", "arm64"), FALLBACK_PACKAGE)
+  assert.equal(platformFallbackName("linux", "x64"), FALLBACK_MODULE)
+  assert.equal(platformFallbackName("darwin", "x64"), FALLBACK_MODULE)
+  assert.equal(platformFallbackName("win32", "arm64"), FALLBACK_MODULE)
   assert.equal(platformFallbackName("win32", "x64"), null)
 })
 
