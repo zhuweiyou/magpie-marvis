@@ -6,9 +6,8 @@
 //   业务   /v3/*                  （钱包、用户信息；需要 md5 签名）
 //
 // ⚠ 模型表来自 Marvis 自己的 `_internal/CONFIG`（Fernet 加密的 config_defaults.yaml）。
-//   `model` 字段填的是**槽位名**，服务端再路由到真实模型
-//   （例：`main-auto` → 实际 `deepseek-v4-1-flash-261017`）。
-//   响应体的 `model` 字段会回真实模型名，看那个才是准的。
+//   `model` 字段填的是**槽位名**（api.id）；响应体里的 `model` 是上游实际返回名
+//   （2026-12-19 实测见 SERVED_BY_SLOT）。
 
 /** 厂商 id：agent 用 `<id>/<model>` 命名 */
 export const PROVIDER = "marvis"
@@ -82,95 +81,65 @@ const DEFAULT_OUTPUT = 32_000
  * 静态模型表 —— 没人登录时也能显示。
  *
  * 每条：`[槽位 id, 显示名, 上下文, 能力]`
- *   · `auto` 结尾的是服务端自动路由槽位（"按任务难度匹配 Hy4 / DeepSeek V4.1 Flash"）
- *   · 其余是显式模型
  *
- * ⚠ 只列**真实存在**的槽位（来自 config_defaults.yaml 的 25 条注册表），
- *   不猜、不补。`local_model` / `warmup_model` / `*placeholder` 是内部占位，不对外。
+ * 2026-12-19 实测：只保留「文本请求 + 带图请求都成功」的槽位。
+ * 显示名 = 槽位名（api.id），不再维护两套名字和旧名别名。
  */
 const TABLE = [
-  // ⚠ 上下文窗口：实测 main-auto 发 400,000 字符（190,511 tokens）返回 200，
-  //   已远超 config_defaults.yaml 声明的 128k —— 所以按 1M 声明（用户要求，出问题再调）。
-  // ⚠ 2026-11-06 逐槽位实测（每槽连发 5 次、5 种不同难度提示词，路由 100% 稳定）。
-  //   显示名 = **真实模型名**，槽位名写进 id —— 卡片上看到的就是实际在跑什么。
-  // ⚠ 真实模型 id 不能直接当 `model` 传（会 400 无效模型id），只能填槽位名。
-  //
-  // 为什么不列 file-auto / computer-auto / browser-auto / app-auto：
-  //   前三个实测**全部**路由到 `deepseek-v4-1-flash-261017`，和 main-auto 一模一样，
-  //   列出来只会在列表里重复 4 条同名模型。main-auto 是主对话槽位，最稳定，留它一个。
-  //
-  // 已移除（上游 400 无效模型id / 500 / 空响应，不是我们这边的问题）：
-  //   glm-5v-turbo-thinking · claude-opus-4-6-thinking · memory-compress · profile-request-placeholder
-  //   kimi-k2.5（500 RPC）· hunyuan-2.0-instruct-20251111（空响应）· venus-vision-llm（→ default）
-
   // ── DeepSeek ────────────────────────────────────────────────
-  ["main-auto", "deepseek-v4-1-flash-261017", 1_000_000, { reasoning: true, tools: true, vision: true, efforts: ["low", "high", "max"] }],
-  // ⚠ 2026-11-13 实测：`deepseek-v4-pro-external` 回的是 `deepseek-v4-1-flash-261017`，
-  //   不是名字暗示的 pro —— 显示名跟着实际值走，并加后缀与上面的 main-auto 区分。
-  //   留这条的理由：auto 家族（main-auto / file-auto / computer-auto / browser-auto）
-  //   在服务端是**按账号**改路由的，这条固定映射不受影响 —— 账号被改路由时它是可用的替代槽位。
-  //
-  // ⚠ 2026-11-17（issue #43）：被改路由的号会落到**某个旧快照**，而旧快照的名字**不固定** ——
-  //   已知出现过 `deepseek-v4-flash-ga-260731`（#13）与 `deepseek-v4-flash-202605`（#43）。
-  //   所以别把任何具体名字写死成「降级落点」；判定只认响应体里的 `model`，
-  //   自查用 `node scripts/probe-served-model.mjs`。
-  //
-  // ⚠ 2026-11-15：后缀**必须是纯 ASCII、不能有空格与全角括号**（此前用的是 ` (防降级)`）。
-  //   用户实测在 VS Code Copilot 里选它会在回复阶段一直卡住（DSH 下同一条正常，见 issue #15）——
-  //   模型名带空格/中文在客户端那一层会被拿去做 header 或 URL 处理，非 ASCII 会出问题。
-  ["deepseek-v4-pro-external", "deepseek-v4-1-flash-261017-antidowngrade", 1_000_000, { reasoning: true, tools: true, vision: true, efforts: ["low", "high", "max"] }],
-  ["hy3-preview-agent", "deepseek-v4-flash-ga-260731", 1_000_000, { reasoning: true, tools: true }],
-
-  // ── 其他厂商 ─────────────────────────────────────────────────
-  ["hy3-preview-agent-real", "hy3", 1_000_000, { reasoning: true, tools: true }],
-  ["claude-sonnet-4-6", "claude-sonnet-4-6", 1_000_000, { reasoning: true, tools: true, vision: true }],
-  ["claude-opus-4-6", "claude-opus-4-6", 1_000_000, { reasoning: true, tools: true, vision: true }],
-  ["gpt-5.4", "gpt-5.4-2026-03-05", 1_000_000, { reasoning: true, tools: true, vision: true }],
-  ["hunyuan-turbos-vision", "HY-Vision-2.0-instruct", 32_000, { vision: true }],
+  ["deepseek-v4.1-flash-external", "deepseek-v4.1-flash-external", 1_000_000, { reasoning: true, tools: true, vision: true, efforts: ["low", "high", "max"] }],
+  ["deepseek-v4-pro-external", "deepseek-v4-pro-external", 1_000_000, { reasoning: true, tools: true, vision: true, efforts: ["low", "high", "max"] }],
+  ["deepseek-v4.1-flash-official", "deepseek-v4.1-flash-official", 1_000_000, { reasoning: true, tools: true, vision: true }],
+  ["hy3-preview-agent-real", "hy3-preview-agent-real", 1_000_000, { reasoning: true, tools: true, vision: true }],
+  ["hunyuan-turbos-vision", "hunyuan-turbos-vision", 32_000, { vision: true }],
+  ["venus-vision-llm", "venus-vision-llm", 200_000, { reasoning: true, vision: true }],
+  // ── auto ────────────────────────────────────────────────────
+  ["main-auto", "main-auto", 200_000, { reasoning: true, tools: true, vision: true }],
+  ["file-auto", "file-auto", 200_000, { reasoning: true, tools: true, vision: true }],
+  ["computer-auto", "computer-auto", 200_000, { reasoning: true, tools: true, vision: true }],
+  ["browser-auto", "browser-auto", 200_000, { reasoning: true, tools: true, vision: true }],
+  ["app-auto", "app-auto", 200_000, { reasoning: true, tools: true, vision: true }],
 ]
 
-/**
- * 旧版存量的模型 ID 别名。
- *
- * ⚠ 0.2.x 的 `staticModels()` 返回的是数组，magpie 把它持久化成了数组下标
- * `"0"…"7"`；路由组因此写着 `marvis/0`，请求体里的 `model` 也是 `"0"`，
- * 上游会回 `400 无效模型 id`。
- *
- * 新配置会改成按槽位名存，但用户已有的路由不能作废 —— 所以在 loader 里
- * 把纯数字 ID 映射回 TABLE 顺序对应的槽位，旧路由继续可用。
- */
-export const MODEL_ALIASES = Object.freeze(
-  Object.fromEntries(TABLE.map(([id], index) => [String(index), id])),
+/** 槽位名 → 卡片/路由上显示的名字。现在显示名就是槽位名，不再有别名层。 */
+export const DISPLAY_BY_SLOT = Object.freeze(
+  Object.fromEntries(TABLE.map(([slot, name]) => [slot, name])),
 )
 
+/** 显示名 → 上游槽位名。显示名 = 槽位名，所以这张表是恒等映射。 */
+export const SLOT_BY_DISPLAY = Object.freeze(
+  Object.fromEntries(TABLE.map(([slot, name]) => [name, slot])),
+)
+
+/** 把模型 ID 归一成上游槽位名；未知 ID 原样返回。 */
+export function canonicalModelId(model) {
+  const id = String(model ?? "")
+  return SLOT_BY_DISPLAY[id] ?? id
+}
+
 /**
- * provider 卡片里的开关（magpie 的 `auth.options`，#2038）。
- *
- * magpie 把每条渲染成一行 Off/On 开关，放在供应商编辑器里（和账号、路由、模型同一张卡），
- * 用户点一下立刻保存；插件用 `input.magpie.option("marvis", key)` 读，
- * **改完不用重启、下一个请求就生效**。
- *
- * 位置：条目上写 `placement: "top"` 就会被画在**账号下面、路由上面**（magpie #5269）；
- * 不写（或写别的）则排在模型之后、高级折叠之前。我们两条都放 top —— 这两个开关是这张卡上
- * 唯一需要用户先看的设置，排在路由/模型之后基本等于找不到。
- *
- * 字段约束（magpie 侧强校验，写错就整条被丢）：`key` 必须 `[a-z0-9_-]{1,40}` 且唯一；
- * `label` ≤60 字符；`description` ≤300；`labels` / `descriptions` / `confirms` 是多语言版本
- * （`{"zh": "…"}`），`label` 本身必须留着，老版本 magpie 只读它。最多 16 条。
- *
- * ⚠ **这里不写 `description`**：magpie 的 `.plugin-options`（`plugin-options` 是
- * `display:flex` 的 `.stack`）只给每个选项留了一行的高度，多出来的那行会**压在下一个 field
- * （模型列表）上**（0.2.47 / 0.2.48 实测，两张截图）。插件的渲染自己改不了，能改的只有
- * 「让每条只占一行」—— 所以说明写进 `label`（≤60 字符），`description` 一律留空。
+ * 槽位 → 上游响应 model 字段的实测值（2026-12-19，3 个账号）。
+ * 只作自查/判断用；不拿它当 `model` 上传。main-auto 是自动路由，2 个账号回 default、
+ * 1 个账号回 deepseek-v4.1-flash-external，这里记多数值。
  */
-/**
- * 插件选项里的那个键：**就是给用户看的字段名**，所以用中文。
- *
- * 设置 → 插件 → 本插件那一行的「选项」框里，用户看到的就是
- * `{ "提示词首行替换": "You are a helpful assistant." }`。
- * 键名是我们自己定的（magpie 只要求值是一个对象），随时能改；改成中文以后
- * 不用猜 `text` 是什么意思。老版本存过的 `text` / `firstLine.text` 仍然读。
- */
+export const SERVED_BY_SLOT = Object.freeze({
+  "deepseek-v4.1-flash-external": "deepseek-v4.1-flash-external",
+  "deepseek-v4-pro-external": "deepseek-v4.1-flash-external",
+  "deepseek-v4.1-flash-official": "deepseek-v4.1-flash-official",
+  "hy3-preview-agent-real": "hy4-flash",
+  "hunyuan-turbos-vision": "HY-Vision-2.0-instruct",
+  "venus-vision-llm": "server:279790",
+  "main-auto": "default",
+  "file-auto": "deepseek-v4.1-flash-external",
+  "computer-auto": "deepseek-v4.1-flash-external",
+  "browser-auto": "deepseek-v4.1-flash-external",
+  "app-auto": "deepseek-v4.1-flash-official",
+})
+
+export function expectedServedModel(slot) {
+  return SERVED_BY_SLOT[slot] ?? slot
+}
+
 export const FIRST_LINE_OPTION_KEY = "提示词首行替换"
 
 export const PLUGIN_OPTIONS = Object.freeze([
@@ -196,61 +165,6 @@ export const PLUGIN_OPTIONS = Object.freeze([
     },
   }),
 ])
-
-/**
- * 槽位「应该」服务哪个上游模型名 —— 自查探针与测试共用。
- *
- * ⚠ 不能直接拿 `DISPLAY_BY_SLOT` 比：显示名里有**我们加的后缀**
- *   （`deepseek-v4-1-flash-261017-antidowngrade`），而上游回的 model 一直是
- *   `deepseek-v4-1-flash-261017`。后缀只是 UI 标记，剥掉才是上游名字。
- *
- * @param {string} slot
- * @returns {string}
- */
-export const OURS_DISPLAY_SUFFIX = "-antidowngrade"
-
-export function expectedServedModel(slot) {
-  const display = DISPLAY_BY_SLOT[slot] ?? slot
-  return display.endsWith(OURS_DISPLAY_SUFFIX) ? display.slice(0, -OURS_DISPLAY_SUFFIX.length) : display
-}
-
-/** 槽位名 → 卡片/路由上显示的真实模型名 */
-export const DISPLAY_BY_SLOT = Object.freeze(
-  Object.fromEntries(TABLE.map(([slot, name]) => [slot, name])),
-)
-
-/**
- * 已下线的**旧显示名** → 当前槽位。
- *
- * ⚠ 与 `MODEL_ALIASES`（数字下标）分开：那个锁的是 TABLE 位置契约，这个只管改过名的条目。
- *
- * `deepseek-v4-pro-external` 在 0.2.22 及以前的展示名是 `deepseek-v4-pro-202606`；
- * 2026-11-13 实测该槽位实际回 `deepseek-v4-1-flash-261017`，显示名随之改。
- * 用户的路由组里可能还写着旧名字（`marvis/deepseek-v4-pro-202606`）——
- * 不归一就会被原样发给上游，回 `400 无效模型id`，等于升级即打断在用的路由。
- */
-const LEGACY_DISPLAY_ALIASES = Object.freeze({
-  "deepseek-v4-pro-202606": "deepseek-v4-pro-external",
-  // 0.2.23 / 0.2.24 用过的带中文后缀的显示名。0.2.25 换成纯 ASCII（见 TABLE 里的注释），
-  // 已经写好它的路由组不能因此 400。
-  "deepseek-v4-1-flash-261017 (防降级)": "deepseek-v4-pro-external",
-})
-
-/** 真实模型名 → 上游接受的槽位名 */
-export const SLOT_BY_DISPLAY = Object.freeze(
-  Object.fromEntries(TABLE.map(([slot, name]) => [name, slot])),
-)
-
-/**
- * 把模型 ID 归一成上游槽位名；未知 ID 原样返回。
- * 支持：旧数字下标 `"0"`、已下线的旧显示名、真实模型名、已经是槽位名。
- * @param {unknown} model
- * @returns {string}
- */
-export function canonicalModelId(model) {
-  const id = String(model ?? "")
-  return MODEL_ALIASES[id] ?? LEGACY_DISPLAY_ALIASES[id] ?? SLOT_BY_DISPLAY[id] ?? id
-}
 
 /** 已确认会持续失败、必须在本地拦截的模型 ID；其他旧槽位仍由上游判定。 */
 export const UNAVAILABLE_MODEL_IDS = Object.freeze(["kimi-k2.5"].map((id) => id.trim().toLowerCase()))

@@ -34,21 +34,22 @@ magpie provider on marvis
 
 ## 提供的模型
 
-共 8 个模型（模型列表里以 `marvis/` 开头）：
+模型列表（模型列表里以 `marvis/` 开头，模型名就是上游 `api.id`；全部实测支持图片）：
 
-- `deepseek-v4-1-flash-261017`（主路由）
-- `deepseek-v4-1-flash-261017-antidowngrade`（防降级路由）
-- `deepseek-v4-flash-ga-260731`
-- `hy3`
-- `claude-sonnet-4-6`
-- `claude-opus-4-6`
-- `gpt-5.4-2026-03-05`
-- `HY-Vision-2.0-instruct`
+- `deepseek-v4.1-flash-external`
+- `deepseek-v4-pro-external`
+- `deepseek-v4.1-flash-official`
+- `hy3-preview-agent-real`
+- `hunyuan-turbos-vision`
+- `venus-vision-llm`
+- `main-auto`
+- `file-auto`
+- `computer-auto`
+- `browser-auto`
+- `app-auto`
 
 ## 常见问题
 
-- **图片识别有问题**：默认视觉模型是 `marvis/HY-Vision-2.0-instruct`；如果识别不准或识别不了，请在供应商设置中指定其它视觉模型。
 - **`503 header_unavailable`**：确认已装 `@zhuweiyou/magpie-marvis-fallback`（本版固定走纯 JS 算法）。
 - **`403 risk_blocked`（4100404）**：上游风控拦截，不是登录失效。先停用等待冷却，不要连续重试。
 - **登录过期**：重新走一遍「添加账号」的登录方式。
-- **主路由答非所问 / 模型被换**：账号可能被服务端改路由到旧快照 `deepseek-v4-flash-ga-260731`，可改用 `deepseek-v4-1-flash-261017-antidowngrade` 槽位。
