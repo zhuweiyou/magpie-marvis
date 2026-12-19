@@ -37,6 +37,5 @@ magpie provider on marvis
 
 ## 常见问题
 
-- **`503 header_unavailable`**：确认安装的是完整包（含内置 `src/fingerprint/` 设备指纹模块）。
 - **`403 risk_blocked`（4100404）**：上游风控拦截，不是登录失效。先停用等待冷却，不要连续重试。
 - **登录过期**：重新走一遍「添加账号」的登录方式。
