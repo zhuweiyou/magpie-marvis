@@ -21,7 +21,7 @@ magpie provider on marvis
 
 ## 提供的模型
 
-模型列表（模型列表里以 `marvis/` 开头，模型名就是上游 `api.id`；全部实测支持图片）：
+模型列表（模型列表里以 `marvis/` 开头，模型名就是上游 `api.id`）：
 
 - `deepseek-v4.1-flash-external`
 - `deepseek-v4-pro-external`

@@ -1,7 +1,7 @@
 {
   "name": "@zhuweiyou/magpie-marvis",
   "version": "0.9.0",
-  "description": "magpie / OpenCode provider plugin for Tencent Marvis: its vision-capable models through the Marvis model gateway — no API key to paste, sign in with QQ or WeChat.",
+  "description": "magpie / OpenCode provider plugin for Tencent Marvis: its models through the Marvis model gateway — no API key to paste, sign in with QQ or WeChat.",
   "type": "module",
   "main": "./index.mjs",
   "exports": "./index.mjs",

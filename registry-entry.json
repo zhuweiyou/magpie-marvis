@@ -5,7 +5,7 @@
     "marvis"
   ],
   "summary": {
-    "en": "Tencent Marvis's vision-capable models, called straight through its model gateway with your QQ / WeChat sign-in — no API key to paste.",
-    "zh": "把腾讯 Marvis 的支持图片的模型接进 magpie，用你的 QQ / 微信登录态直连它的模型网关，不用粘贴 key。"
+    "en": "Tencent Marvis's models, called straight through its model gateway with your QQ / WeChat sign-in — no API key to paste.",
+    "zh": "把腾讯 Marvis 的模型接进 magpie，用你的 QQ / 微信登录态直连它的模型网关，不用粘贴 key。"
   }
 }
