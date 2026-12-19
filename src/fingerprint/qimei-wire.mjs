@@ -18,17 +18,6 @@ function appendVarint(out, value) {
   out.push(Number(v))
 }
 
-function varintSize(value) {
-  let v = BigInt(value)
-  if (v < 0n) v &= UINT64_MAX
-  let n = 1
-  while (v >= 0x80n) {
-    v >>= 7n
-    n += 1
-  }
-  return n
-}
-
 function appendBytesField(out, number, value) {
   appendVarint(out, number << 3 | 2)
   appendVarint(out, value.length)

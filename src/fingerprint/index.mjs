@@ -2,7 +2,7 @@ import { createHash } from "node:crypto"
 import { readFileSync } from "node:fs"
 
 export { mintUskey, buildTlv, buildStream, buildPayload, selftest } from "./local-uskey.mjs"
-export { generateQimei, generateQimeiSync } from "./qimei-client.mjs"
+export { generateQimei } from "./qimei-client.mjs"
 
 export function macForOpenid(openid) {
   const digest = createHash("sha256").update("marvis-local-mac:" + openid).digest()

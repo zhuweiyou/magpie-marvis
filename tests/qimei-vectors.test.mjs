@@ -1,12 +1,9 @@
 import test from "node:test"
 import assert from "node:assert/strict"
-import { createHash } from "node:crypto"
+import { encodeHeader, encodeDevicePayload, encodeInnerFrame, FALLBACK_INNER_KEY } from "../src/fingerprint/qimei-wire.mjs"
+import { computeSignature, chacha20 } from "../src/fingerprint/qimei-sign.mjs"
+import { serializeMap } from "../src/fingerprint/qimei-packet.mjs"
 
-import { encodeHeader, encodeDevicePayload, encodeInnerFrame, FALLBACK_INNER_KEY } from "../src/device-fingerprint/qimei-wire.mjs"
-import { computeSignature, chacha20 } from "../src/device-fingerprint/qimei-sign.mjs"
-import { serializeMap } from "../src/device-fingerprint/qimei-packet.mjs"
-
-const sha = (buf) => createHash("sha256").update(buf).digest("hex").slice(0, 16)
 
 const MAC = "0200008a3f19"
 const GUID = "9C2B8F7A1E4D6C3B5A8E2F1D0C9B7A6E"

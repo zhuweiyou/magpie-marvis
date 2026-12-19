@@ -1,5 +1,4 @@
 import { createHash, randomBytes } from "node:crypto"
-import { execFileSync } from "node:child_process"
 import { encodeHeader, encodeDevicePayload, encodeInnerFrame, FALLBACK_INNER_KEY } from "./qimei-wire.mjs"
 import { encodePacket } from "./qimei-packet.mjs"
 import { decodeResponse } from "./qimei-protocol.mjs"
@@ -131,85 +130,4 @@ export async function generateQimei(mac, config, opts = {}) {
     throw new Error(`QIMEI 上游 HTTP ${response.status}: ${text.slice(0, 200)}`)
   }
   return decodeResponse(text, { key, iv })
-}
-
-export function generateQimeiSync(mac, config, opts = {}) {
-  validateConfig(config)
-  const macHex = normalizeMac(mac)
-
-  const guid = createHash("md5")
-    .update("qimei-experimental-mac-v1:" + macHex, "ascii")
-    .digest("hex")
-    .toUpperCase()
-
-  const nowNs = BigInt(Date.now()) * 1000000n + (process.hrtime.bigint() % 1000000n)
-  const timestampMs = Number(nowNs / 1000000n)
-  const ticks100ns = nowNs / 100n
-
-  const header = buildHeader(config, guid, timestampMs)
-  const device = buildDevice(config, macHex, guid)
-
-  const innerKey = config.inner_key_hex
-    ? Buffer.from(config.inner_key_hex, "hex")
-    : FALLBACK_INNER_KEY
-  const key = randomBytes(16)
-  const iv = randomBytes(16)
-  const nonce = randomBytes(8)
-  const rsaPadding = randomNonZero(221)
-
-  const inner = encodeInnerFrame(
-    encodeHeader(header),
-    encodeDevicePayload(device),
-    { version: config.inner_version ?? 1, key: innerKey },
-  )
-
-  const signingCfg = config.signing || {}
-  const body = encodePacket(inner, {
-    appKey: Buffer.from(config.app_key, "ascii"),
-    rsaPublicKeyPem: config.rsa_public_key_pem,
-    key,
-    iv,
-    nonce,
-    timestampMs,
-    ticks100ns,
-    signing: {
-      version: signingCfg.version ?? 0,
-      seed8: Buffer.from(signingCfg.seed8_hex || "0000000000000000", "hex"),
-      tail4: Buffer.from(signingCfg.tail4_hex || "00000000", "hex"),
-      enabled: signingCfg.enabled !== false,
-    },
-    rsaPadding,
-  })
-
-  const args = ["-sS", "--max-time", String(Math.round((opts.timeoutMs ?? 8000) / 1000)),
-                "-X", "POST"]
-  for (const [name, value] of Object.entries({ ...(config.headers || {}), "Accept-Encoding": "identity" })) {
-    args.push("-H", `${name}: ${value}`)
-  }
-  args.push("--data-binary", "@-", "-w", "\n%{http_code}", config.endpoint)
-
-  let out
-  try {
-    out = execFileSync("curl", args, {
-      input: body,
-      maxBuffer: 1 << 20,
-      timeout: (opts.timeoutMs ?? 8000) + 2000,
-      stdio: ["pipe", "pipe", "pipe"],
-    })
-  } catch (err) {
-    const msg = err && err.message ? err.message : String(err)
-    if (/timed?\s*out|ETIMEDOUT|max-time|SIGTERM/i.test(msg)) {
-      throw new Error("QIMEI 请求超时")
-    }
-    throw new Error(`QIMEI 请求失败: ${msg.slice(0, 120)}`)
-  }
-
-  const text = out.toString("utf8")
-  const cut = text.lastIndexOf("\n")
-  const httpCode = Number(text.slice(cut + 1).trim())
-  const payload = cut >= 0 ? text.slice(0, cut) : text
-  if (!Number.isInteger(httpCode) || httpCode < 200 || httpCode >= 300) {
-    throw new Error(`QIMEI 上游 HTTP ${httpCode}: ${payload.slice(0, 120)}`)
-  }
-  return decodeResponse(payload, { key, iv })
 }

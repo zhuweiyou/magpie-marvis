@@ -16,8 +16,7 @@
 //   · 成功 → `302` + `Set-Cookie`（openid/accesstoken/refreshtoken/...），**不是 JSON**
 //   所以必须 `redirect: "manual"`，跟随 302 会把登录态丢掉。
 
-import { BASE, QQ_APP_ID, WX_APP_ID, BUSINESS_ID, LOGIN_TYPE } from "../context.mjs"
-import { ualSignature } from "./protocol.mjs"
+import { BASE, QQ_APP_ID, WX_APP_ID, LOGIN_TYPE } from "../context.mjs"
 import { expiresAtOf, ttlFor } from "./expiry.mjs"
 import { createHash } from "node:crypto"
 import { createRequire } from "node:module"

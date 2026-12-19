@@ -1,6 +1,6 @@
 # 设备指纹（纯 JS）
 
-原 `@zhuweiyou/magpie-marvis-fallback` 包，已并入主包 `src/device-fingerprint/`。
+原 `@zhuweiyou/magpie-marvis-fallback` 包，已并入主包 `src/fingerprint/`。
 
 - `index.mjs`：导出 `mintUskey` / `generateQimei` / `macForOpenid` / `qimeiConfig`
 - `local-uskey.mjs`：uskey 纯 JS 现签（AES-128-CBC + TEA 双反馈 + 自定义 base64）

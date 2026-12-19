@@ -2,8 +2,6 @@ import { createCipheriv, createPublicKey } from "node:crypto"
 import { computeSignature } from "./qimei-sign.mjs"
 
 const INT64_MAX = (1n << 63n) - 1n
-const RSA_BASE64_BYTES = 344
-const ESCAPED = new Set([0x22, 0x2f, 0x5c])
 
 function modPow(base, exp, mod) {
   let result = 1n

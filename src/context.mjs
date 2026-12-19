@@ -7,7 +7,7 @@
 //
 // ⚠ 模型表来自 Marvis 自己的 `_internal/CONFIG`（Fernet 加密的 config_defaults.yaml）。
 //   `model` 字段填的是**槽位名**（api.id）；响应体里的 `model` 是上游实际返回名
-//   （2026-12-19 实测见 SERVED_BY_SLOT）。
+//   `model` 是上游响应字段，可能随上游变化。
 
 /** 厂商 id：agent 用 `<id>/<model>` 命名 */
 export const PROVIDER = "marvis"
@@ -115,29 +115,6 @@ export const SLOT_BY_DISPLAY = Object.freeze(
 export function canonicalModelId(model) {
   const id = String(model ?? "")
   return SLOT_BY_DISPLAY[id] ?? id
-}
-
-/**
- * 槽位 → 上游响应 model 字段的实测值（2026-12-19，3 个账号）。
- * 只作自查/判断用；不拿它当 `model` 上传。main-auto 是自动路由，2 个账号回 default、
- * 1 个账号回 deepseek-v4.1-flash-external，这里记多数值。
- */
-export const SERVED_BY_SLOT = Object.freeze({
-  "deepseek-v4.1-flash-external": "deepseek-v4.1-flash-external",
-  "deepseek-v4-pro-external": "deepseek-v4.1-flash-external",
-  "deepseek-v4.1-flash-official": "deepseek-v4.1-flash-official",
-  "hy3-preview-agent-real": "hy4-flash",
-  "hunyuan-turbos-vision": "HY-Vision-2.0-instruct",
-  "venus-vision-llm": "server:279790",
-  "main-auto": "default",
-  "file-auto": "deepseek-v4.1-flash-external",
-  "computer-auto": "deepseek-v4.1-flash-external",
-  "browser-auto": "deepseek-v4.1-flash-external",
-  "app-auto": "deepseek-v4.1-flash-official",
-})
-
-export function expectedServedModel(slot) {
-  return SERVED_BY_SLOT[slot] ?? slot
 }
 
 export const FIRST_LINE_OPTION_KEY = "提示词首行替换"

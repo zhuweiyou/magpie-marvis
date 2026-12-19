@@ -2,7 +2,7 @@ import test from "node:test"
 import assert from "node:assert/strict"
 import { createHash } from "node:crypto"
 
-import { mintUskey, selftest, buildTlv, buildStream, buildPayload } from "../src/device-fingerprint/local-uskey.mjs"
+import { mintUskey, selftest, buildTlv, buildStream, buildPayload } from "../src/fingerprint/local-uskey.mjs"
 
 const QIMEI = "ae4d11adae8bf584ed1aed8730001911ac06"
 const BUS = "marvisAgentTag=main&marvisConversationID=11111111-1111-1111-1111-111111111111&marvisResponseID=chatcmpl-22222222-2222-2222-2222-222222222222&marvisScene=agent_chat&model=main-auto&nonce=33333333-3333-3333-3333-333333333333&originOpenID=5A428647C87D7ADC9DF0DC7E192CF0C1"

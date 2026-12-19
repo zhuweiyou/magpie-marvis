@@ -16,7 +16,7 @@
 // 把 UAL 签名头加到模型网关上是**错**的：会从 403 风控变成 401 登录态过期（实测）。
 
 import { createHash, randomUUID } from "node:crypto"
-import { ACCESS_KEY, BUSINESS_ID, CLIENT, BROWSER_UA, BASE, DEFAULT_MODEL } from "../context.mjs"
+import { ACCESS_KEY, BUSINESS_ID, CLIENT, BROWSER_UA, DEFAULT_MODEL } from "../context.mjs"
 import { getUskey, qimei36Of, clientVersion } from "./fingerprint.mjs"
 
 /** 2026-12 实测可用的场景值；不要在没重新验证的情况下改回 agent_chat */
@@ -167,6 +167,3 @@ export function businessHeaders(acct, { query, method = "GET" }) {
     "Ual-Access-Openid": acct.openid,
   }
 }
-
-/** 模型网关地址 */
-export const CHAT_URL = `${BASE}/v1/chat/completions`
