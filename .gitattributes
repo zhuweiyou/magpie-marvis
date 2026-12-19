@@ -1,5 +1,2 @@
 # 统一文本文件的行尾：检入检出都用 LF
 * text=auto eol=lf
-
-# BeaconAPI_Base.framework 带 Apple 代码签名，必须与客户端原始字节一致，禁止 Git 做行尾转换
-packages/magpie-marvis-darwin-arm64/BeaconAPI_Base.framework/** -text
