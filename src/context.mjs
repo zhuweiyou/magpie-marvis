@@ -89,16 +89,16 @@ const TABLE = [
   // ── DeepSeek ────────────────────────────────────────────────
   ["deepseek-v4.1-flash-external", "deepseek-v4.1-flash-external", 1_000_000, { reasoning: true, tools: true, vision: true, efforts: ["low", "high", "max"] }],
   ["deepseek-v4-pro-external", "deepseek-v4-pro-external", 1_000_000, { reasoning: true, tools: true, vision: true, efforts: ["low", "high", "max"] }],
-  ["deepseek-v4.1-flash-official", "deepseek-v4.1-flash-official", 1_000_000, { reasoning: true, tools: true, vision: true }],
-  ["hy3-preview-agent-real", "hy3-preview-agent-real", 1_000_000, { reasoning: true, tools: true, vision: true }],
+  ["deepseek-v4.1-flash-official", "deepseek-v4.1-flash-official", 1_000_000, { reasoning: true, tools: true, vision: true, efforts: ["low", "high", "max"] }],
+  ["hy3-preview-agent-real", "hy3-preview-agent-real", 1_000_000, { reasoning: true, tools: true, vision: true, efforts: ["low", "high", "max"] }],
   ["hunyuan-turbos-vision", "hunyuan-turbos-vision", 32_000, { vision: true }],
-  ["venus-vision-llm", "venus-vision-llm", 200_000, { reasoning: true, vision: true }],
+  ["venus-vision-llm", "venus-vision-llm", 200_000, { reasoning: true, vision: true, efforts: ["low", "high", "max"] }],
   // ── auto ────────────────────────────────────────────────────
-  ["main-auto", "main-auto", 200_000, { reasoning: true, tools: true, vision: true }],
-  ["file-auto", "file-auto", 200_000, { reasoning: true, tools: true, vision: true }],
-  ["computer-auto", "computer-auto", 200_000, { reasoning: true, tools: true, vision: true }],
-  ["browser-auto", "browser-auto", 200_000, { reasoning: true, tools: true, vision: true }],
-  ["app-auto", "app-auto", 200_000, { reasoning: true, tools: true, vision: true }],
+  ["main-auto", "main-auto", 200_000, { reasoning: true, tools: true, vision: true, efforts: ["low", "high", "max"] }],
+  ["file-auto", "file-auto", 200_000, { reasoning: true, tools: true, vision: true, efforts: ["low", "high", "max"] }],
+  ["computer-auto", "computer-auto", 200_000, { reasoning: true, tools: true, vision: true, efforts: ["low", "high", "max"] }],
+  ["browser-auto", "browser-auto", 200_000, { reasoning: true, tools: true, vision: true, efforts: ["low", "high", "max"] }],
+  ["app-auto", "app-auto", 200_000, { reasoning: true, tools: true, vision: true, efforts: ["low", "high", "max"] }],
 ]
 
 /** 槽位名 → 卡片/路由上显示的名字。现在显示名就是槽位名，不再有别名层。 */
