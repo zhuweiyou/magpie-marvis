@@ -1,7 +1,7 @@
 // Marvis 上游协议 —— 请求头与签名
 //
 // ⚠ 本文件的请求形状按 2026-12 直打上游的实测版本固定：
-//     · Marvis-Scene = chat（不是 agent_chat / preload_summary）
+//     · Marvis-Scene = agent_chat（实测 chat 会被上游路由到 deepseek-v4-flash-volcengine）
 //     · Ual-Access-Login-Type = 6（客户端登录态；账号自己的 loginType 可覆盖）
 //     · Ual-Access-MarvisExt 只放 8 个键，字母序、紧凑 JSON：
 //         clientPlatformVersion / clientVersion / guid / nonce / originOpenID /
@@ -19,8 +19,8 @@ import { createHash, randomUUID } from "node:crypto"
 import { ACCESS_KEY, BUSINESS_ID, CLIENT, BROWSER_UA, DEFAULT_MODEL } from "../context.mjs"
 import { getUskey, qimei36Of, clientVersion } from "./fingerprint.mjs"
 
-/** 2026-12 实测可用的场景值；不要在没重新验证的情况下改回 agent_chat */
-const SCENE = "chat"
+/** 2026-12-19 实测：agent_chat 不会降级；chat 会回 deepseek-v4-flash-volcengine */
+const SCENE = "agent_chat"
 const AGENT_TAG = "main"
 /** 客户端登录态的类型码。QQ/微信 OAuth 账号会在 metadata 里带 1/2，由调用方覆盖 */
 const CLIENT_LOGIN_TYPE = "6"
