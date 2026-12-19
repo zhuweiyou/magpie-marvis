@@ -3,8 +3,6 @@
 把腾讯 Marvis 的模型接进 magpie 的供应商插件。
 非官方插件，与腾讯公司无关。
 
-设备指纹出票走内置的纯 JS 算法（`src/device-fingerprint/`），所有平台都用它，不依赖原生平台包。
-
 ## 在 magpie 里安装
 
 1. 打开 magpie → **设置 → 插件 → 添加插件**
