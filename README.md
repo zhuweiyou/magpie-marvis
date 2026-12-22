@@ -34,6 +34,23 @@ magpie provider on marvis
 - `computer-auto`
 - `browser-auto`
 - `app-auto`
+- `marvis-image`（文生图，在「图像生成」里用，不走对话）
+
+## 文生图
+
+`marvis-image` 是图像生成模型，走 `/v1/images/generations`（OpenAI images 形状），不走 `/v1/chat/completions`。
+
+1. magpie → 设置 → 模型 → **图像生成** → 选 `marvis/marvis-image`
+2. 调用 `/v1/images/generations`（或客户端里的画图按钮），返回 `{"created":…,"data":[{"b64_json":"…"}]}`
+
+边界：
+
+- 生成较慢：实测 512×512 约 50 秒，尺寸越大越慢
+- `size` 写 `宽x高`（如 `1024x1024`）；不写或写 `auto` 由上游自己定
+- `n` 最多 4（逐个排队生成，时间翻倍）
+- 不支持 `images/edits`（返回 400）
+- 在对话里选 `marvis-image` 会返回本地 404（提示去「图像生成」里选）
+- 插件轮询上限 15 分钟；magpie 的「图像生成超时」默认 5 分钟（可调），到点会 abort
 
 ## 常见问题
 
