@@ -34,23 +34,35 @@ magpie provider on marvis
 - `computer-auto`
 - `browser-auto`
 - `app-auto`
-- `marvis-image`（文生图，在「图像生成」里用，不走对话）
+- `marvis-image`（文生图，在 magpie 的「生图模型」里用，不走对话）
 
 ## 文生图
 
 `marvis-image` 是图像生成模型，走 `/v1/images/generations`（OpenAI images 形状），不走 `/v1/chat/completions`。
 
-1. magpie → 设置 → 模型 → **图像生成** → 选 `marvis/marvis-image`
-2. 调用 `/v1/images/generations`（或客户端里的画图按钮），返回 `{"created":…,"data":[{"b64_json":"…"}]}`
+### 在 magpie 里配置
 
-边界：
+1. 安装/升级插件后，模型列表里会出现 `marvis/marvis-image`
+2. 打开 **设置 → 模型 → 生图模型**（图像生成），选择 `marvis/marvis-image` —— 不选或选「自动」时，magpie 可能会挑别的生图模型
+3. 可选：在 **设置 → 模型 → 生图超时** 调整等待时间（默认 5 分钟，可设 1~60 分钟；插件自己轮询上限 15 分钟，到点由 magpie abort）
+4. 要在 Agent 里用：在 magpie 的 **资源库** 把 **Magpie Image** 添加给对应 Agent（Claude Code / Codex / DSH 等；也可以在「生图模型」页面点「把 Magpie Image 添加给 Agent…」）。Agent 会得到 `generate_image` / `generation_result` 工具，图片默认保存在当前项目的 `generated-images/`，可以用 `path` 指定位置
+5. 不通过 Agent 时，也可以直接调用 magpie 的 `/v1/images/generations`：
 
-- 生成较慢：实测 512×512 约 50 秒，尺寸越大越慢
+```bash
+curl -s http://127.0.0.1:3425/v1/images/generations \
+  -H "Content-Type: application/json" \
+  -d '{"model":"marvis/marvis-image","prompt":"一只坐在窗台上的橘猫，水彩风","size":"1024x1024","n":1}'
+```
+
+返回 `{"created":…,"data":[{"b64_json":"…"}]}`（PNG base64）。
+
+### 边界
+
+- 生成较慢：实测 512×512 约 50 秒，尺寸越大越慢；Magpie Image 的工具调用约 20 秒没完成会先返回 id，再用 `generation_result` 等结果
 - `size` 写 `宽x高`（如 `1024x1024`）；不写或写 `auto` 由上游自己定
 - `n` 最多 4（逐个排队生成，时间翻倍）
-- 不支持 `images/edits`（返回 400）
-- 在对话里选 `marvis-image` 会返回本地 404（提示去「图像生成」里选）
-- 插件轮询上限 15 分钟；magpie 的「图像生成超时」默认 5 分钟（可调），到点会 abort
+- 不支持 `/images/edits`（返回 400）；Magpie Image 的 `reference_images` 编辑/合成也不可用
+- 在对话里选 `marvis-image` 会返回本地 404（提示去「生图模型」里选）
 
 ## 常见问题
 
