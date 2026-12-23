@@ -94,7 +94,7 @@ export async function marvisExt(acct, identity) {
     login_openid: acct?.openid ?? "",
     login_type: identity.loginType ?? "6",
   })
-  const qimei = qimei36Of(acct?.openid ?? "")
+  const qimei = await qimei36Of(acct?.openid ?? "")
   return JSON.stringify({
     ...(qimei ? { qimei36: qimei } : {}),
     osVersion: OS_VERSION,

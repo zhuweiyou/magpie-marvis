@@ -8,6 +8,9 @@
 //   它会拦下：缺 used、aside 带 amount/limit、时间不是 ISO —— 这五类写法不会抛错，
 //   只会让卡片显示「剩余额度未知」，而这个号在智能路由里等于不存在（HOOKS §三）。
 
+import { mkdir, writeFile } from "node:fs/promises"
+import { homedir } from "node:os"
+import { join } from "node:path"
 import { usage as buildUsage, usageWindow } from "../quota.mjs"
 import { businessHeaders } from "../marvis/protocol.mjs"
 import { BASE } from "../context.mjs"
@@ -40,14 +43,11 @@ export function nextResetAt(now = new Date()) {
  * 上游失败时留一份现场（不含 token），方便排查「卡片刻度不更新」。
  * @param {unknown} err
  */
-function recordFailure(err) {
+async function recordFailure(err) {
   try {
-    const { mkdirSync, writeFileSync } = require("node:fs")
-    const { homedir } = require("node:os")
-    const { join } = require("node:path")
     const dir = join(homedir(), ".cache", "magpie")
-    mkdirSync(dir, { recursive: true })
-    writeFileSync(
+    await mkdir(dir, { recursive: true })
+    await writeFile(
       join(dir, "marvis-wallet-error.json"),
       `${JSON.stringify({ at: new Date().toISOString(), message: String(/** @type {any} */ (err)?.message ?? err) }, null, 2)}\n`,
     )
@@ -85,7 +85,7 @@ export function usageHook() {
       wallet = JSON.parse(text)?.data
       if (!wallet) throw new Error(`返回体没有 data：${text.slice(0, 200)}`)
     } catch (err) {
-      recordFailure(err)
+      await recordFailure(err)
       // 读取失败不要把整次判死：返回空窗口 + error，magpie 会保留旧值
       return { error: `读取令牌钱包失败：${/** @type {any} */ (err)?.message ?? err}`, windows: [] }
     }

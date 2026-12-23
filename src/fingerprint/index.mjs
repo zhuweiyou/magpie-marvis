@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto"
-import { readFileSync } from "node:fs"
+import { readFile } from "node:fs/promises"
 
 export { mintUskey, buildTlv, buildStream, buildPayload, selftest } from "./local-uskey.mjs"
 export { generateQimei } from "./qimei-client.mjs"
@@ -13,10 +13,10 @@ export function macForOpenid(openid) {
 
 let defaultConfig
 
-export function qimeiConfig() {
+export async function qimeiConfig() {
   if (defaultConfig !== undefined) return defaultConfig
   try {
-    defaultConfig = JSON.parse(readFileSync(new URL("./qimei-default.json", import.meta.url), "utf8"))
+    defaultConfig = JSON.parse(await readFile(new URL("./qimei-default.json", import.meta.url), "utf8"))
   } catch {
     defaultConfig = null
   }

@@ -38,12 +38,24 @@
 // ⚠ 本模块不依赖任何第三方包；Node 22+ 的全局 WebSocket 足够。
 // ⚠ 只读页面 URL，不读 Cookie、不注入脚本；窗口关闭后临时 profile 会被删掉。
 
-import { spawn } from "node:child_process"
-import { existsSync, mkdtempSync, rmSync } from "node:fs"
+import { execFile, spawn } from "node:child_process"
+import { access, mkdtemp, rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { createServer } from "node:net"
-import { execFileSync } from "node:child_process"
+import { promisify } from "node:util"
+
+const execFileAsync = promisify(execFile)
+
+/** 文件是否存在（异步） */
+async function existsPath(path) {
+  try {
+    await access(path)
+    return true
+  } catch {
+    return false
+  }
+}
 
 const WIN_EXES = [
   "chrome.exe",
@@ -143,7 +155,7 @@ export function isCallbackUrl(url, matcher) {
 }
 
 /** Windows 注册表 App Paths 查浏览器；查不到返回空串。 */
-export function registryAppPath(exe) {
+export async function registryAppPath(exe) {
   if (process.platform !== "win32") return ""
   for (const root of ["HKCU", "HKLM"]) {
     for (const tail of [
@@ -151,14 +163,14 @@ export function registryAppPath(exe) {
       `SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\App Paths\\${exe}`,
     ]) {
       try {
-        const out = execFileSync("reg", ["query", `${root}\\${tail}`, "/ve"], {
+        const { stdout: out } = await execFileAsync("reg", ["query", `${root}\\${tail}`, "/ve"], {
           encoding: "utf8",
           timeout: 5000,
-          stdio: ["ignore", "pipe", "ignore"],
+          windowsHide: true,
         })
         const line = out.split("\n").find((l) => /REG_SZ/i.test(l))
         const path = line?.split("REG_SZ")[1]?.trim()
-        if (path && existsSync(path)) return path
+        if (path && (await existsPath(path))) return path
       } catch {
         /* 没有这个键 */
       }
@@ -172,7 +184,7 @@ export function registryAppPath(exe) {
  * @param {{platform?:string, env?:Record<string,string>, lookup?:(exe:string)=>string}} [o]
  * @returns {{name:string, path:string}[]}
  */
-export function browserCandidates({ platform = process.platform, env = process.env, lookup = registryAppPath } = {}) {
+export async function browserCandidates({ platform = process.platform, env = process.env, lookup = registryAppPath } = {}) {
   const h = env.HOME || env.USERPROFILE || ""
   const local = env.LOCALAPPDATA || ""
   const roaming = env.APPDATA || ""
@@ -185,7 +197,7 @@ export function browserCandidates({ platform = process.platform, env = process.e
   if (platform === "win32") {
     const list = []
     for (const exe of WIN_EXES) {
-      const fromRegistry = lookup(exe)
+      const fromRegistry = await lookup(exe)
       if (fromRegistry) add(list, exe.replace(/\.exe$/i, ""), fromRegistry)
     }
     add(list, "Chrome", join(pf, "Google", "Chrome", "Application", "chrome.exe"))
@@ -245,24 +257,41 @@ function dedupe(list) {
 /** 缓存：注册表查询要跑十几次 `reg query`，不缓存会让 `authorize()` 慢到 1 秒以上 */
 let browserCache = null
 let browserCached = false
+let browserLoading = null
 
 /**
  * 第一个真实存在的候选；没有返回 null。
  *
  * ⚠ 结果**进程内缓存**：`authorize()` 必须立刻返回（HOOKS 四·陷阱 1），
- *   而注册表查询是同步阻塞的 —— 每次登录都重查十几遍会让 UI 卡住。
+ *   而注册表查询很慢 —— 每次登录都重查十几遍会让 UI 卡住。
  */
-export function findBrowser({ platform = process.platform, env = process.env, exists = existsSync, lookup = registryAppPath } = {}) {
+export async function findBrowser({ platform = process.platform, env = process.env, exists = existsPath, lookup = registryAppPath } = {}) {
   if (browserCached) return browserCache
-  browserCache = browserCandidates({ platform, env, lookup }).find((b) => exists(b.path)) ?? null
-  browserCached = true
-  return browserCache
+  if (!browserLoading) {
+    browserLoading = (async () => {
+      const candidates = await browserCandidates({ platform, env, lookup })
+      let found = null
+      for (const b of candidates) {
+        if (await exists(b.path)) {
+          found = b
+          break
+        }
+      }
+      browserCache = found
+      browserCached = true
+      return found
+    })().finally(() => {
+      browserLoading = null
+    })
+  }
+  return browserLoading
 }
 
 /** 测试用：清掉浏览器缓存 */
 export function resetBrowserCache() {
   browserCache = null
   browserCached = false
+  browserLoading = null
 }
 
 async function freePort() {
@@ -317,7 +346,7 @@ export async function openIsolatedLogin({
   // 去掉 g/y 标志：带 lastIndex 的正则在循环里 `.test()` 会时真时假
   const matcher = match instanceof RegExp ? new RegExp(match.source, match.flags.replace(/[gy]/g, "")) : null
 
-  const profile = mkdtempSync(join(tmpdir(), "magpie-marvis-login-"))
+  const profile = await mkdtemp(join(tmpdir(), "magpie-marvis-login-"))
   const port = await freePort()
   const child = spawn(
     browser.path,
@@ -343,14 +372,14 @@ export async function openIsolatedLogin({
     { stdio: "ignore", windowsHide: false },
   )
 
-  const cleanup = () => {
+  const cleanup = async () => {
     try {
       child.kill()
     } catch {
       /* 已经退出 */
     }
     try {
-      rmSync(profile, { recursive: true, force: true })
+      await rm(profile, { recursive: true, force: true })
     } catch {
       /* 临时目录删不掉不影响主流程 */
     }
@@ -582,7 +611,7 @@ export async function openIsolatedLogin({
       }
     }
   } finally {
-    cleanup()
+    await cleanup()
   }
 }
 

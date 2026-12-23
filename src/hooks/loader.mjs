@@ -15,6 +15,13 @@ import { ImageError, generateImages } from "../marvis/image.mjs"
 import { normalizeTools } from "../marvis/tool-schema.mjs"
 import { normalizeParams } from "../marvis/params.mjs"
 import { InvalidImageError, normalizeMessages } from "../marvis/images.mjs"
+import {
+  noteRiskBlocked,
+  clearRiskBlocked,
+  riskCooldownLeft,
+  noteRiskCooldown,
+  clearRiskCooldown,
+} from "../marvis/fingerprint.mjs"
 
 /**
  * 上游说「模型不行」的信号 —— 只收**模型级**的，映射成 404（搁置这个模型，不打死账号）。
@@ -434,6 +441,20 @@ export function loaderHook(input, options = {}) {
           })
         }
 
+        // 设备级本地冷却：4100404 之后的一段时间里不再向 Marvis 上游发请求（越打越狠），
+        // 直接 429 + Retry-After 让宿主换号/等。
+        const coolLeft = await riskCooldownLeft(creds.openid)
+        if (coolLeft > 0) {
+          const secs = Math.max(1, Math.ceil(coolLeft / 1000))
+          return errorResponse(
+            429,
+            "risk_blocked",
+            `上游风控拦截（4100404）后的本地冷却中，还有约 ${Math.ceil(coolLeft / 60000)} 分钟`
+              + "（冷却期内不再向 Marvis 上游发请求）。已交给宿主换下一个账号或稍后再试。",
+            { "retry-after": String(secs) },
+          )
+        }
+
         if (isImageRequest) {
           return handleImageRequest(creds, init, url)
         }
@@ -628,7 +649,15 @@ export function loaderHook(input, options = {}) {
           return errorResponse(503, "upstream_unreachable", `连不上 Marvis 网关：${err?.message ?? err}`)
         }
 
-        if (response.ok) return normalizeStreaming(response)
+        if (response.ok) {
+          try {
+            await clearRiskBlocked(creds.openid)
+            await clearRiskCooldown(creds.openid)
+          } catch {
+            /* 清计时失败不影响请求 */
+          }
+          return normalizeStreaming(response)
+        }
 
         // —— 错误分流：只读 **错误** 的 body（成功响应绝不读，见文件头 ⚠）——
         let text = ""
@@ -644,19 +673,35 @@ export function loaderHook(input, options = {}) {
           })
         }
         if (RISK_BLOCK.test(text)) {
-          // ⚠ 4100404 必须 fail-fast：503 在 magpie 是「可重试」语义，宿主会把一次用户请求
-          //   放大成多次上游请求（社区实测最多 7 次），反而拖长设备冷却。
-          //   官方 MarvisAgent 对 4100404 也是直接终止并提示，不重试。
-          //   403 在 magpie 是非重试语义；仍然只影响本次请求，不会标记登录失效。
+          // 上游明确风控：记录设备级冷却（本地挡一段时间，不再向任何上游发请求），
+          // 持续未解封时自动换一台虚拟设备；返回 429 + Retry-After 交给宿主换号或等待。
+          let rotatedNote = ""
+          /** @type {Record<string, string>} */
+          let riskHeaders = {}
+          try {
+            const rot = await noteRiskBlocked(creds.openid)
+            if (rot && rot.rotated) {
+              rotatedNote = "已为该账号更换了一台虚拟设备（下次请求生效）。"
+              await clearRiskCooldown(creds.openid)
+            } else {
+              const cd = await noteRiskCooldown(creds.openid)
+              if (cd.ms > 0) {
+                rotatedNote = `本地冷却 ${Math.round(cd.ms / 60000)} 分钟（期间不再向上游发请求）。`
+                riskHeaders = { "retry-after": String(Math.max(1, Math.ceil(cd.ms / 1000))) }
+              }
+            }
+          } catch {
+            /* 冷却/自愈失败不影响这次的 429 */
+          }
           return errorResponse(
-            403,
+            429,
             "risk_blocked",
             "上游风控拦截（4100404）：这是 Marvis 按设备指纹 / 出口 / 账号累计判定的风控，"
-              + "不是登录失效，也不是密钥错。插件已按当前设备指纹出票；本次是 fail-fast，"
-              + "不会自动重试——官方客户端遇到 4100404 也是直接终止，重试只会拖长冷却。"
-              + "请先停用并等待冷却（数分钟到数小时，严重时 1–3 天），先在官方客户端确认恢复，"
-              + "再只发一次 main-auto。换账号没用，换 IP、换 UA 也无效。"
+              + "不是登录失效，也不是密钥错。"
+              + "换账号或立刻重试不会解决；插件会在冷却期内本地拦截，不再向 Marvis 上游发请求。"
+              + rotatedNote
               + `原始返回：${text.slice(0, 300)}`,
+            riskHeaders,
           )
         }
         if (MODEL_ISSUE.test(text) || response.status === 404) {
