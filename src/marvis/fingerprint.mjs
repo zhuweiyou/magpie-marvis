@@ -115,11 +115,27 @@ async function saveQimeiCache() {
 }
 
 /**
+ * 现申请一枚全新的 qimei36（随机 MAC → 上游申请）。
+ * 上游对 qimei36 有"刚申请就要马上用"的时间窗：新申请的 qimei36 必须在极短时间内
+ * 用在请求里，隔几秒再去用同一枚就会 4100404。
+ */
+export async function freshQimei36() {
+  const mod = await loadFingerprint()
+  if (!mod) throw new Error("设备指纹模块加载失败")
+  const config = typeof mod.qimeiConfig === "function" ? await mod.qimeiConfig() : null
+  if (!config) throw new Error("qimei-default.json 读取失败")
+  const generated = await mod.generateQimei(randomMac(), config)
+  const qimei = String(generated?.qimei36 ?? "").trim().toLowerCase()
+  if (!/^[0-9a-f]{36}$/.test(qimei)) throw new Error(`qimei36 不合法：${qimei}`)
+  return qimei
+}
+
+/**
  * 纯 JS 出票：openid 派生固定 MAC → 申请 qimei36（按 openid 缓存）→ mintUskey。
  * 第一次 600ms 左右，之后 1ms；qimei36 落盘，重启不重申请。
  *
  * @param {string} busInfo
- * @param {{ login_openid?: string }} account
+ * @param {{ login_openid?: string, qimei36?: string }} account
  * @returns {Promise<string>} 失败返回空串；具体错误在 fingerprintError 里
  */
 async function fingerprintUskey(busInfo, account = {}) {
@@ -131,8 +147,12 @@ async function fingerprintUskey(busInfo, account = {}) {
     return ""
   }
 
-  await loadQimeiCache()
-  let qimei36 = qimeiByOpenid.get(openid) || ""
+  let qimei36 = String(account.qimei36 ?? "").trim().toLowerCase()
+  if (!/^[0-9a-f]{36}$/.test(qimei36)) qimei36 = ""
+  if (!qimei36) {
+    await loadQimeiCache()
+    qimei36 = qimeiByOpenid.get(openid) || ""
+  }
   if (!qimei36) {
     const config = typeof mod.qimeiConfig === "function" ? await mod.qimeiConfig() : null
     if (!config) throw new Error("qimei-default.json 读取失败")
@@ -163,7 +183,7 @@ function warn(message) {
  *
  * @param {string} busInfo
  * @param {string} appVersion
- * @param {{ guid?: string, login_openid?: string, login_type?: string }} [account]
+ * @param {{ guid?: string, login_openid?: string, login_type?: string, qimei36?: string }} [account]
  * @returns {Promise<string>}
  */
 export async function getUskey(busInfo, appVersion, account = {}) {

@@ -27,7 +27,7 @@ writeFileSync(cache, JSON.stringify({ [OPENID]: { qimei36: QIMEI, at: new Date()
 process.env.MARVIS_QIMEI_CACHE = cache
 delete process.env.MARVIS_CLIENT_VERSION
 delete process.env.MARVIS_SCENE
-delete process.env.MARVIS_QIMEI36
+process.env.MARVIS_QIMEI36 = QIMEI
 delete process.env.MARVIS_ALLOW_RANDOM_USKEY
 
 test.after(() => rmSync(dir, { recursive: true, force: true }))

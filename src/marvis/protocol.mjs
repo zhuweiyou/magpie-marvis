@@ -18,7 +18,7 @@
 import { createHash, randomUUID } from "node:crypto"
 import * as zlib from "node:zlib"
 import { ACCESS_KEY, BUSINESS_ID, CLIENT, BROWSER_UA, DEFAULT_MODEL } from "../context.mjs"
-import { getUskey, qimei36Of, clientVersion } from "./fingerprint.mjs"
+import { getUskey, freshQimei36, clientVersion } from "./fingerprint.mjs"
 
 /** 2026-12-19 实测：agent_chat 不会降级；chat 会回 deepseek-v4-flash-volcengine */
 const SCENE = "agent_chat"
@@ -89,12 +89,15 @@ export function requestIdentity(acct, opts = {}) {
  */
 export async function marvisExt(acct, identity) {
   const version = clientVersion()
+  // 上游要求 qimei36 是刚申请、立刻用上的那枚；每次都现申请新的
+  const envQimei = String(process.env.MARVIS_QIMEI36 || "").trim()
+  const qimei = /^[0-9a-f]{36,40}$/i.test(envQimei) ? envQimei.toLowerCase() : await freshQimei36()
   const uskey = await getUskey(identity.busInfo, version, {
     guid: acct?.guid ?? "",
     login_openid: acct?.openid ?? "",
     login_type: identity.loginType ?? "6",
+    qimei36: qimei,
   })
-  const qimei = await qimei36Of(acct?.openid ?? "")
   return JSON.stringify({
     ...(qimei ? { qimei36: qimei } : {}),
     osVersion: OS_VERSION,
