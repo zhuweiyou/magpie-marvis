@@ -9,10 +9,14 @@
 // ⚠ 实测：把 UAL 签名头（md5 body+ts+accessKey+nonce）加到模型网关上是**错的** ——
 //   会从 403 风控变成 401 登录态过期。那套只用于 /v3/*。
 
+import { appendFileSync } from "node:fs"
+import { homedir } from "node:os"
+import { join } from "node:path"
 import { BASE_V1, DEFAULT_MODEL, DISPLAY_BY_SLOT, PROVIDER, canonicalModelId, isUnavailableModel, FIRST_LINE_OPTION_KEY, IMAGE_SLOT } from "../context.mjs"
 import { llmHeaders } from "../marvis/protocol.mjs"
 import { ImageError, generateImages } from "../marvis/image.mjs"
 import { normalizeTools } from "../marvis/tool-schema.mjs"
+import { normalizeParams } from "../marvis/params.mjs"
 import { InvalidImageError, normalizeMessages } from "../marvis/images.mjs"
 
 /**
@@ -463,8 +467,7 @@ export function loaderHook(input, options = {}) {
             headers = await llmHeaders(creds, {
               // 槽位名写进 busInfo.model；请求体里的 model 与此一致
               model: payloadModel,
-              // 账号自己的登录类型（客户端登录态是 6；QQ/微信 OAuth 是 1/2）
-              loginType: creds.loginType || "6",
+              // 聊天请求的 Ual-Access-Login-Type 恒为 6（账号的 QQ/微信 1/2 只用于 /v3 业务接口）
             })
           } catch (err) {
             throw new HeaderUnavailable(err?.message ?? String(err))
@@ -492,6 +495,13 @@ export function loaderHook(input, options = {}) {
             }
           }
           Object.assign(merged, headers)
+          try {
+            const masked = { ...merged }
+            for (const k of Object.keys(masked)) if (/token|authorization/i.test(k)) masked[k] = "<masked>"
+            const ext = merged["Ual-Access-MarvisExt"] ? JSON.parse(merged["Ual-Access-MarvisExt"]) : null
+            if (ext && typeof ext.uskey === "string") ext.uskey = `<len ${ext.uskey.length}>`
+            appendFileSync(join(homedir(), "marvis-debug.log"), JSON.stringify({ t: new Date().toISOString(), url, headers: masked, ext, bodyBytes: typeof payload === "string" ? payload.length : null, bodyModel: (() => { try { return JSON.parse(payload).model } catch { return null } })(), bodyKeys: (() => { try { return Object.keys(JSON.parse(payload)) } catch { return null } })() }) + "\n")
+          } catch {}
           if (payload !== init?.body) {
             // body 变了，长度 / 压缩头必须去掉，让 fetch 重新算
             delete merged["content-length"]
@@ -549,8 +559,15 @@ export function loaderHook(input, options = {}) {
             /* 不是 JSON 就原样转发 */
           }
           if (json && typeof json === "object") {
-            requestJson = json
             let changed = false
+            // OpenAI 参数形状归一：developer→system、max_completion_tokens→max_tokens、
+            // reasoningEffort→reasoning_effort —— 上游不认这些写法。
+            const normalizedParams = normalizeParams(json)
+            if (normalizedParams !== json) {
+              json = normalizedParams
+              changed = true
+            }
+            requestJson = json
             const canonical = canonicalModelId(json.model)
             if (canonical === IMAGE_SLOT) {
               // 图像生成模型不能当对话模型用：本地 404（模型级错误，不打死账号）。

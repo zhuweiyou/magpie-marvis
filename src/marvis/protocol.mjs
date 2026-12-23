@@ -2,10 +2,10 @@
 //
 // ⚠ 本文件的请求形状按 2026-12 直打上游的实测版本固定：
 //     · Marvis-Scene = agent_chat（实测 chat 会被上游路由到 deepseek-v4-flash-volcengine）
-//     · Ual-Access-Login-Type = 6（客户端登录态；账号自己的 loginType 可覆盖）
-//     · Ual-Access-MarvisExt 只放 8 个键，字母序、紧凑 JSON：
-//         clientPlatformVersion / clientVersion / guid / nonce / originOpenID /
-//         qimei36 / reqScene / uskey
+//     · Ual-Access-Login-Type = 6（聊天请求恒为 6；账号的 QQ/微信 1/2 只用于 /v3 业务接口）
+//     · Ual-Access-MarvisExt 对齐官方 agent_chat 抓包，紧凑 JSON、键序固定：
+//         qimei36 / osVersion / guid / uskey / nonce / reqScene / taskType /
+//         clientVersion / clientPlatform / clientPlatformVersion / isIoa
 //     · busInfo 七段，model= 用槽位名；uskey 由 Beacon SDK 按这份 busInfo 现签
 //     · UA 用 Marvis agent 自己的 AsyncOpenAI/Python 2.32.0
 //
@@ -16,14 +16,31 @@
 // 把 UAL 签名头加到模型网关上是**错**的：会从 403 风控变成 401 登录态过期（实测）。
 
 import { createHash, randomUUID } from "node:crypto"
+import * as zlib from "node:zlib"
 import { ACCESS_KEY, BUSINESS_ID, CLIENT, BROWSER_UA, DEFAULT_MODEL } from "../context.mjs"
 import { getUskey, qimei36Of, clientVersion } from "./fingerprint.mjs"
 
 /** 2026-12-19 实测：agent_chat 不会降级；chat 会回 deepseek-v4-flash-volcengine */
 const SCENE = "agent_chat"
 const AGENT_TAG = "main"
-/** 客户端登录态的类型码。QQ/微信 OAuth 账号会在 metadata 里带 1/2，由调用方覆盖 */
+/**
+ * 聊天请求的 Ual-Access-Login-Type 恒为 6（官方 agent_chat 抓包）。
+ * QQ/微信 OAuth 账号在 metadata 里带的 1/2 只用于 /v3 业务接口（businessHeaders）。
+ */
 const CLIENT_LOGIN_TYPE = "6"
+
+/**
+ * 运行时能不能解 zstd —— Node ≥22.15 的 zlib 有 zstdDecompressSync；Node 18 没有。
+ * 官方是 "gzip, deflate, br, zstd"：能解就照发；解不了就不发
+ * （发了收到 zstd 响应不报错，但 body 是乱码）。
+ */
+const ZSTD_OK = typeof zlib.zstdDecompressSync === "function"
+export const ACCEPT_ENCODING = ZSTD_OK ? "gzip, deflate, br, zstd" : "gzip, deflate, br"
+
+/** 官方 agent_chat 抓包的客户端固定取值 */
+const OS_VERSION = "Windows-10-10.0.20348"
+const CLIENT_PLATFORM = "Windows"
+const CLIENT_PLATFORM_VERSION = "1.60.3800.108"
 
 function hex32() {
   return randomUUID().replace(/-/g, "")
@@ -43,8 +60,9 @@ export function requestIdentity(acct, opts = {}) {
   const agentTag = opts.agentTag || process.env.MARVIS_AGENT_TAG || AGENT_TAG
   const scene = opts.scene || process.env.MARVIS_SCENE || SCENE
   const model = opts.model || DEFAULT_MODEL
-  const conversationId = opts.conversationId || `conv_${hex32()}`
-  const responseId = opts.responseId || `resp_${hex32()}`
+  const identityId = hex32()
+  const conversationId = opts.conversationId || `conv_${identityId}`
+  const responseId = opts.responseId || `resp_${identityId}`
   const nonce = opts.nonce || randomUUID()
   const loginType = String(opts.loginType || process.env.MARVIS_LOGIN_TYPE || CLIENT_LOGIN_TYPE)
   const busInfo = [
@@ -60,14 +78,13 @@ export function requestIdentity(acct, opts = {}) {
 }
 
 /**
- * `Ual-Access-MarvisExt` —— single 实测可用的 8 段形状。
+ * `Ual-Access-MarvisExt` —— 官方 agent_chat 抓包的形状。
  *
- * ⚠ 不要加 osVersion / taskType / clientPlatform / isIoa / subScene：
- *   single 用 8 段能过，fix 0.2.58 用 11 段失败 —— 字段集本身就是被校验的形状。
- * ⚠ JSON 必须紧凑（不能有空格），键按字母序；服务端按原文字符串校验。
+ * ⚠ JSON 必须紧凑（不能有空格），键序就是下面这个顺序；服务端按原文字符串校验。
+ * ⚠ 不要加 originOpenID（官方没有）。
  *
  * @param {{ guid?: string, openid?: string }} acct
- * @param {{ busInfo: string, nonce: string, loginType?: string }} identity
+ * @param {{ busInfo: string, nonce: string, loginType?: string, scene?: string }} identity
  * @returns {Promise<string>}
  */
 export async function marvisExt(acct, identity) {
@@ -77,15 +94,20 @@ export async function marvisExt(acct, identity) {
     login_openid: acct?.openid ?? "",
     login_type: identity.loginType ?? "6",
   })
+  const qimei = qimei36Of(acct?.openid ?? "")
   return JSON.stringify({
-    clientPlatformVersion: version,
-    clientVersion: version,
+    ...(qimei ? { qimei36: qimei } : {}),
+    osVersion: OS_VERSION,
     guid: acct?.guid ?? "",
-    nonce: identity.nonce,
-    originOpenID: acct?.openid ?? "",
-    qimei36: qimei36Of(acct?.openid ?? ""),
-    reqScene: 1,
     uskey,
+    nonce: identity.nonce,
+    // 官方 agent_chat 抓包的 reqScene 是 0；其它场景是 1
+    reqScene: identity.scene === "agent_chat" ? 0 : 1,
+    taskType: "user",
+    clientVersion: version,
+    clientPlatform: CLIENT_PLATFORM,
+    clientPlatformVersion: CLIENT_PLATFORM_VERSION,
+    isIoa: false,
   })
 }
 
@@ -101,6 +123,7 @@ export async function llmHeaders(acct, opts = {}) {
   const ext = await marvisExt(acct, identity)
   return {
     Accept: "application/json",
+    "Accept-Encoding": ACCEPT_ENCODING,
     "Content-Type": "application/json",
     "User-Agent": CLIENT,
     "X-Stainless-Lang": "python",
@@ -110,18 +133,20 @@ export async function llmHeaders(acct, opts = {}) {
     "X-Stainless-Runtime": "CPython",
     "X-Stainless-Runtime-Version": "3.11.9",
     "X-Stainless-Async": "async:asyncio",
+    "X-Stainless-Raw-Response": "true",
+    "X-Stainless-Read-Timeout": "600.0",
     "X-Stainless-Retry-Count": "0",
     Authorization: "Bearer placeholder",
     "Ual-Access-Openid": acct.openid,
     "Ual-Access-Access-Token": acct.accessToken,
-    "Ual-Access-Login-Type": identity.loginType,
+    // 聊天请求恒为 6（官方 agent_chat 抓包）；QQ/微信的 1/2 只用于 /v3 业务接口
+    "Ual-Access-Login-Type": CLIENT_LOGIN_TYPE,
     "Ual-Access-Guid": acct.guid ?? "",
     "Ual-Access-Requestid": identity.responseId,
     "Marvis-AgentTag": identity.agentTag,
     "Marvis-Conversation-ID": identity.conversationId,
     "Marvis-Response-ID": identity.responseId,
     "Marvis-Scene": identity.scene,
-    "Marvis-Model-Level": "1",
     "Marvis-Protocol-Version": "1000",
     "X-Device-GUID": acct.guid ?? "",
     "Ual-Access-MarvisExt": ext,

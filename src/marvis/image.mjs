@@ -134,14 +134,13 @@ export function buildImagePrompt(prompt, size, count = 1) {
  * @param {"sse"|"json"|"raw"} mode
  */
 function imageHeaders(acct, conversationId, mode) {
-  const loginType =
-    acct.loginType === "WX" ? "2" : acct.loginType === "QC" ? "1" : String(acct.loginType || "1")
   const headers = {
     "A2A-Version": "1.0",
     "User-Agent": CLIENT,
     "Ual-Access-Openid": acct.openid,
     "Ual-Access-Access-Token": acct.accessToken,
-    "Ual-Access-Login-Type": loginType,
+    // 官方抓包恒为 6（与对话请求同一口径）；QQ/微信的 1/2 只用于 /v3 业务接口
+    "Ual-Access-Login-Type": "6",
     "Ual-Access-Guid": acct.guid ?? "",
     "Marvis-AgentTag": "file-agent",
     "Marvis-Conversation-ID": conversationId,

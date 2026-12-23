@@ -12,7 +12,6 @@ import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs"
 import { homedir } from "node:os"
 import { dirname, join } from "node:path"
 
-const IS_MAC = process.platform === "darwin"
 const FINGERPRINT_MODULE = new URL("../fingerprint/index.mjs", import.meta.url).href
 const USKEY_BYTES = 376
 
@@ -163,11 +162,11 @@ export function qimei36Of(openid = "") {
   return ""
 }
 
-/** 客户端版本（写进 MarvisExt 的 clientVersion / clientPlatformVersion） */
+/** 客户端版本（写进 MarvisExt 的 clientVersion） */
 export function clientVersion() {
   const env = String(process.env.MARVIS_CLIENT_VERSION || "").trim()
   if (env) return env
-  return IS_MAC ? "1.60.3111" : "1.60.3700.78"
+  return "1.60.3800.870"
 }
 
 /** 本地随机 uskey —— 只用于开发兜底（正式环境必 4100404） */
