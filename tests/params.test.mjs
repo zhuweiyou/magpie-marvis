@@ -44,6 +44,12 @@ test("normalizeParams：驼峰 reasoningEffort 统一成 reasoning_effort", () =
   assert.ok(!("reasoningEffort" in preferSnake))
 })
 
+test("normalizeParams：stream_options 去掉（上游收到它回 403 4100404）", () => {
+  const out = normalizeParams({ messages: [], stream: true, stream_options: { include_usage: true } })
+  assert.ok(!("stream_options" in out))
+  assert.equal(out.stream, true)
+})
+
 test("normalizeParams：没有要改的返回原对象", () => {
   const body = { model: "main-auto", messages: [{ role: "user", content: "hi" }], max_tokens: 100 }
   assert.equal(normalizeParams(body), body)

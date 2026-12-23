@@ -1,9 +1,10 @@
 // OpenAI 请求体参数形状归一 —— 上游只认 OpenAI 的子集，校验严格。
 //
-// 下面几种是客户端合法、上游会 400 的写法，转发前就地归一（不改其它字段）：
+// 下面几种是客户端合法、上游会拒（400 / 403 风控）的写法，转发前就地归一（不改其它字段）：
 //   · `role: "developer"` —— OpenAI 新版 system 的别名，上游回 400 `code 3000101 invalid parameter`
 //   · 同时传 `max_tokens` 与 `max_completion_tokens` —— 上游只认 max_tokens，另一个必定丢弃
 //   · 驼峰 `reasoningEffort` —— 统一成 `reasoning_effort`
+//   · `stream_options` —— 上游见到它直接回 403 `4100404`（风控），一律去掉
 
 /**
  * @param {any} body JSON.parse 后的请求体
@@ -43,6 +44,13 @@ export function normalizeParams(body) {
       next.reasoning_effort = next.reasoningEffort
     }
     delete next.reasoningEffort
+    out = next
+    changed = true
+  }
+
+  if (Object.prototype.hasOwnProperty.call(out, "stream_options")) {
+    const next = { ...out }
+    delete next.stream_options
     out = next
     changed = true
   }

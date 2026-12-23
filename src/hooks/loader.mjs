@@ -9,9 +9,6 @@
 // ⚠ 实测：把 UAL 签名头（md5 body+ts+accessKey+nonce）加到模型网关上是**错的** ——
 //   会从 403 风控变成 401 登录态过期。那套只用于 /v3/*。
 
-import { appendFileSync } from "node:fs"
-import { homedir } from "node:os"
-import { join } from "node:path"
 import { BASE_V1, DEFAULT_MODEL, DISPLAY_BY_SLOT, PROVIDER, canonicalModelId, isUnavailableModel, FIRST_LINE_OPTION_KEY, IMAGE_SLOT } from "../context.mjs"
 import { llmHeaders } from "../marvis/protocol.mjs"
 import { ImageError, generateImages } from "../marvis/image.mjs"
@@ -478,30 +475,29 @@ export function loaderHook(input, options = {}) {
           //   于是上游收到 `magpie/0.1.4342, AsyncOpenAI/Python 2.32.0` —— 既不是官方 UA，
           //   也可能被当成伪造头触发 4100404 风控）。
           const oursLower = new Set(Object.keys(headers).map((k) => k.toLowerCase()))
+          // ⚠ magpie 自己塞进来的 `x-magpie-*` 头（caller-agent / caller-name / fallback）
+          //   不能带给上游：上游按「请求头是不是官方客户端那一套」判风控，多出来的头会 4100404。
+          const keepIncoming = (key) => {
+            const lower = String(key).toLowerCase()
+            return !oursLower.has(lower) && !lower.startsWith("x-magpie-")
+          }
           const merged = {}
           const incoming = init?.headers
           if (incoming && typeof incoming.forEach === "function" && !Array.isArray(incoming)) {
             // Headers 实例
             incoming.forEach((value, key) => {
-              if (!oursLower.has(String(key).toLowerCase())) merged[key] = value
+              if (keepIncoming(key)) merged[key] = value
             })
           } else if (Array.isArray(incoming)) {
             for (const [key, value] of incoming) {
-              if (!oursLower.has(String(key).toLowerCase())) merged[key] = value
+              if (keepIncoming(key)) merged[key] = value
             }
           } else {
             for (const [key, value] of Object.entries(incoming ?? {})) {
-              if (!oursLower.has(String(key).toLowerCase())) merged[key] = value
+              if (keepIncoming(key)) merged[key] = value
             }
           }
           Object.assign(merged, headers)
-          try {
-            const masked = { ...merged }
-            for (const k of Object.keys(masked)) if (/token|authorization/i.test(k)) masked[k] = "<masked>"
-            const ext = merged["Ual-Access-MarvisExt"] ? JSON.parse(merged["Ual-Access-MarvisExt"]) : null
-            if (ext && typeof ext.uskey === "string") ext.uskey = `<len ${ext.uskey.length}>`
-            appendFileSync(join(homedir(), "marvis-debug.log"), JSON.stringify({ t: new Date().toISOString(), url, headers: masked, ext, bodyBytes: typeof payload === "string" ? payload.length : null, bodyModel: (() => { try { return JSON.parse(payload).model } catch { return null } })(), bodyKeys: (() => { try { return Object.keys(JSON.parse(payload)) } catch { return null } })() }) + "\n")
-          } catch {}
           if (payload !== init?.body) {
             // body 变了，长度 / 压缩头必须去掉，让 fetch 重新算
             delete merged["content-length"]
@@ -656,7 +652,7 @@ export function loaderHook(input, options = {}) {
             403,
             "risk_blocked",
             "上游风控拦截（4100404）：这是 Marvis 按设备指纹 / 出口 / 账号累计判定的风控，"
-              + "不是登录失效，也不是密钥错。插件已按 single 实测形状出票；本次是 fail-fast，"
+              + "不是登录失效，也不是密钥错。插件已按当前设备指纹出票；本次是 fail-fast，"
               + "不会自动重试——官方客户端遇到 4100404 也是直接终止，重试只会拖长冷却。"
               + "请先停用并等待冷却（数分钟到数小时，严重时 1–3 天），先在官方客户端确认恢复，"
               + "再只发一次 main-auto。换账号没用，换 IP、换 UA 也无效。"
