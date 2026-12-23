@@ -133,7 +133,7 @@ function oauthLogin(loginType, label, instructions) {  return {
         method: "auto",
         instructions,
         async callback(_url, _input, signal) {
-          const browser = findBrowser()
+          const browser = await findBrowser()
           if (!browser) {
             throw new Error(
               "没有找到可用的 Chromium 内核浏览器（Chrome / Edge / 360 / QQ 浏览器都行）。" +
