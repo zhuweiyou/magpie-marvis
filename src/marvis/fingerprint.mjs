@@ -7,7 +7,7 @@
 //   · 纯 JS mintUskey + qimei36 申请，不依赖 native
 //   · MARVIS_ALLOW_RANDOM_USKEY=1 时的开发兜底（正式环境会 4100404，默认关闭）
 
-import { randomBytes } from "node:crypto"
+import { createHash, randomBytes } from "node:crypto"
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs"
 import { homedir } from "node:os"
 import { dirname, join } from "node:path"
@@ -26,6 +26,24 @@ let qimeiCacheLoaded = false
 function openidOfBusInfo(busInfo) {
   const m = /(?:^|&)originOpenID=([^&\s]+)/.exec(String(busInfo || ""))
   return m ? m[1] : ""
+}
+
+/**
+ * uskey 里的 dev18：同一账号 + 同一 qimei36 固定派生，不每次随机。
+ * 每次请求换 dev18 会被上游当成"另一个设备"，同一台设备连续请求很快吃 4100404。
+ *
+ * @param {string} openid
+ * @param {string} qimei36
+ * @returns {Buffer} 18 字节
+ */
+export function deriveDev18(openid, qimei36) {
+  const qb = Buffer.from(String(qimei36), "hex")
+  if (qb.length !== 18) throw new Error("qimei36 必须是 36 个 hex 字符")
+  const key = String(openid ?? "").trim().toUpperCase()
+  return createHash("sha256")
+    .update(Buffer.concat([Buffer.from("marvis-dev18-v1\0"), Buffer.from(key), Buffer.from("\0"), qb]))
+    .digest()
+    .subarray(0, 18)
 }
 
 async function loadFingerprint() {
@@ -107,7 +125,7 @@ async function fingerprintUskey(busInfo, account = {}) {
     saveQimeiCache()
   }
 
-  const ticket = String(mod.mintUskey(qimei36, busInfo) ?? "").trim()
+  const ticket = String(mod.mintUskey(qimei36, busInfo, { dev18: deriveDev18(openid, qimei36) }) ?? "").trim()
   if (!ticket) throw new Error("mintUskey 返回空")
   lastQimei36 = qimei36
   fingerprintError = ""

@@ -4,7 +4,7 @@ import { mkdtempSync, writeFileSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 
-import { getUskey, qimei36Of } from "../src/marvis/fingerprint.mjs"
+import { getUskey, qimei36Of, deriveDev18 } from "../src/marvis/fingerprint.mjs"
 
 test("getUskey：走内置纯 JS 设备指纹（qimei 缓存命中）", async () => {
   const dir = mkdtempSync(join(tmpdir(), "magpie-marvis-fingerprint-test-"))
@@ -35,4 +35,14 @@ test("qimei36Of：MARVIS_QIMEI36 环境变量优先", () => {
     if (old === undefined) delete process.env.MARVIS_QIMEI36
     else process.env.MARVIS_QIMEI36 = old
   }
+})
+
+test("deriveDev18：同账号 + 同 qimei36 恒定，换账号或换 qimei 就变", () => {
+  const q1 = "a0958967138a7a6a2cc662d830001001ac12"
+  const q2 = "a0958967138a7a6a2cc662d830001001ac13"
+  const a = deriveDev18("openid-a", q1)
+  assert.equal(a.length, 18)
+  assert.deepEqual(a, deriveDev18("openid-a", q1), a)
+  assert.notDeepEqual(deriveDev18("openid-b", q1), a)
+  assert.notDeepEqual(deriveDev18("openid-a", q2), a)
 })
