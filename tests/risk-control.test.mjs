@@ -58,7 +58,7 @@ test("冷却：首次 10 分钟；冷却内不升级；结束后再犯翻倍；�
   assert.equal((await noteRiskCooldown(openid, t0 + 10 * MIN + 3)).ms, 10 * MIN)
 })
 
-test("rotationDue：默认 120 分钟才换设备（0.3.15 阈值）", () => {
+test("rotationDue：默认 120 分钟才换设备", () => {
   const now = 1_000_000_000
   assert.equal(rotationDue({ firstBlockedAt: now }, now + 119 * MIN), false)
   assert.equal(rotationDue({ firstBlockedAt: now }, now + 120 * MIN), true)
