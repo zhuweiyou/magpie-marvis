@@ -29,7 +29,7 @@
     "maxConcurrency": 2,
     "name": "腾讯 Marvis TENCENT",
     "options": {
-      "提示词首行替换": "You are Marvis, Tencent's AI assistant."
+      "提示词首行替换": "你是功能强大的 AI 助手，名字叫 Marvis（马维斯）。你的核心职责是充当用户与当前运行环境之间的智能交互中枢。你具备强大的上下文理解能力，不仅拥有广博的通用知识、擅长逻辑分析和代码辅助，更能根据当前配置调度可用的 Sub-Agents、Skills、Tools，高效执行文件管理、系统配置、文档问答、信息检索等任务。"
     },
     "panels": [
       {

@@ -1,4 +1,4 @@
-// 设备级 4100404 本地冷却 + 风控持续未解封自动换设备（纯判定逻辑，不联网）
+// 设备级 4100404 本地冷却（纯判定逻辑，不联网）
 
 import test from "node:test"
 import assert from "node:assert/strict"
@@ -11,7 +11,6 @@ import {
   riskCooldownLeft,
   noteRiskCooldown,
   clearRiskCooldown,
-  rotationDue,
 } from "../src/marvis/fingerprint.mjs"
 
 const dir = mkdtempSync(join(tmpdir(), "magpie-marvis-risk-test-"))
@@ -20,9 +19,6 @@ process.env.MARVIS_COOLDOWN_TEST = "1"
 delete process.env.MARVIS_COOLDOWN_DISABLE
 delete process.env.MARVIS_COOLDOWN_FIRST_MIN
 delete process.env.MARVIS_COOLDOWN_MAX_MIN
-delete process.env.MARVIS_ROTATE_AFTER_MIN
-delete process.env.MARVIS_ROTATE_COOLDOWN_MIN
-delete process.env.MARVIS_ROTATE_MAX_DAY
 
 test.after(() => rmSync(dir, { recursive: true, force: true }))
 
@@ -58,20 +54,3 @@ test("冷却：首次 10 分钟；冷却内不升级；结束后再犯翻倍；�
   assert.equal((await noteRiskCooldown(openid, t0 + 10 * MIN + 3)).ms, 10 * MIN)
 })
 
-test("rotationDue：默认 120 分钟才换设备", () => {
-  const now = 1_000_000_000
-  assert.equal(rotationDue({ firstBlockedAt: now }, now + 119 * MIN), false)
-  assert.equal(rotationDue({ firstBlockedAt: now }, now + 120 * MIN), true)
-})
-
-test("rotationDue：两次换设备至少间隔 60 分钟，24h 最多 4 次", () => {
-  const now = 1_000_000_000
-  const mk = (firstAgoMin, rotationsAgoMin = []) => ({
-    firstBlockedAt: now - firstAgoMin * MIN,
-    rotations: rotationsAgoMin.map((m) => now - m * MIN),
-  })
-  assert.equal(rotationDue(mk(200, [30]), now), false, "30 分钟前换过 → 还在 60 分钟冷却")
-  assert.equal(rotationDue(mk(200, [61]), now), true, "61 分钟前换过 → 可以再换")
-  assert.equal(rotationDue(mk(300, [240, 180, 120, 70]), now), false, "24h 已换 4 次 → 封顶")
-  assert.equal(rotationDue(mk(300, [1500, 1200, 900, 70]), now), true, "24h 前的记录不占当天额度")
-})
