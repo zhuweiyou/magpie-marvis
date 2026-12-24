@@ -230,48 +230,12 @@ export function localUskey() {
   return randomBytes(USKEY_BYTES).toString("base64")
 }
 
-// ——— 风控后自动换设备 ———
-//
-// 上游风控（4100404）按设备 qimei36 判。同一账号被风控持续一段时间
-// 仍未解封 → 给它换一台算法生成的虚拟设备（新随机 MAC → 新 qimei36），写回 qimei 缓存，
-// 下次请求生效。一次成功应答就清零计时。
-//
-// 可调：MARVIS_ROTATE_AFTER_MIN（多久算"持续被风控"，默认 120）
-//       MARVIS_ROTATE_COOLDOWN_MIN（两次换设备至少间隔，默认 60）
-//       MARVIS_ROTATE_MAX_DAY（每账号 24 小时内最多换几次，默认 4）
-
 function minutesEnv(name, def) {
   const v = Number(process.env[name])
   return Number.isFinite(v) && v > 0 ? v * 60_000 : def * 60_000
 }
 
-const ROTATE_STATE_FILE = "marvis-risk-rotate.json"
-let _rotateState = null
-
-let _rotateStateLoading = null
-
-async function loadRotateState() {
-  if (_rotateState) return _rotateState
-  if (!_rotateStateLoading) {
-    _rotateStateLoading = (async () => {
-      let data = {}
-      try {
-        data = JSON.parse(await readFile(join(configDir(), ROTATE_STATE_FILE), "utf8"))
-      } catch {
-        /* 没有就是空 */
-      }
-      _rotateState = data && typeof data === "object" ? data : {}
-    })()
-  }
-  await _rotateStateLoading
-  return _rotateState
-}
-
-async function saveRotateState() {
-  await writeJsonFile(join(configDir(), ROTATE_STATE_FILE), _rotateState ?? {})
-}
-
-/** 生成一个随机单播 MAC（hex，无分隔符）—— 轮换设备用 */
+/** 生成一个随机单播 MAC（hex，无分隔符）—— 现申请 qimei36 用 */
 function randomMac() {
   const b = randomBytes(6)
   b[0] = 0x02 | (b[0] & 0xfc)
@@ -279,93 +243,10 @@ function randomMac() {
   return [...b].map((x) => x.toString(16).padStart(2, "0")).join("")
 }
 
-const DAY_MS = 24 * 3600 * 1000
-
-/**
- * 该换设备了吗？（纯函数，供单测）
- *
- * @param {{firstBlockedAt?: number, rotations?: number[]}} rec
- * @param {number} now
- * @param {{afterMs?: number, coolMs?: number, maxDay?: number}} [opts]
- * @returns {boolean}
- */
-export function rotationDue(rec, now, opts = {}) {
-  if (!rec || !rec.firstBlockedAt) return false
-  const afterMs = opts.afterMs ?? minutesEnv("MARVIS_ROTATE_AFTER_MIN", 120)
-  const coolMs = opts.coolMs ?? minutesEnv("MARVIS_ROTATE_COOLDOWN_MIN", 60)
-  const maxDay = opts.maxDay ?? (Number(process.env.MARVIS_ROTATE_MAX_DAY) || 4)
-  if (now - rec.firstBlockedAt < afterMs) return false
-  const recent = (rec.rotations || []).filter((t) => typeof t === "number" && now - t < DAY_MS)
-  const last = recent.length ? recent[recent.length - 1] : 0
-  if (last && now - last < coolMs) return false
-  if (recent.length >= maxDay) return false
-  return true
-}
-
-/**
- * 这个账号这次被风控了（上游 4100404）。
- * 首次记下时间；持续超过阈值就给它换一台虚拟设备。
- * 成功应答后由 clearRiskBlocked() 清零。
- *
- * @param {string} openid
- * @returns {Promise<{rotated: boolean}>}
- */
-export async function noteRiskBlocked(openid) {
-  if (!openid || process.env.NODE_TEST_CONTEXT) return { rotated: false }
-  const now = Date.now()
-  const st = await loadRotateState()
-  const rec = st[openid] || (st[openid] = { firstBlockedAt: now, rotations: [] })
-  if (!rec.firstBlockedAt) rec.firstBlockedAt = now
-  rec.lastBlockedAt = now
-
-  const recent = (Array.isArray(rec.rotations) ? rec.rotations : []).filter(
-    (t) => typeof t === "number" && now - t < DAY_MS,
-  )
-  rec.rotations = recent
-  if (!rotationDue(rec, now)) {
-    await saveRotateState()
-    return { rotated: false }
-  }
-
-  const mod = await loadFingerprint()
-  const cfg = mod && typeof mod.qimeiConfig === "function" ? await mod.qimeiConfig() : null
-  if (!cfg) return { rotated: false }
-
-  try {
-    const mac = randomMac()
-    const { qimei36: q } = await mod.generateQimei(mac, cfg)
-    if (typeof q !== "string" || !/^[0-9a-f]{36}$/i.test(q)) return { rotated: false }
-    qimeiByOpenid.set(openid, q.toLowerCase())
-    await saveQimeiCache()
-    rec.rotations = [...recent, now]
-    rec.firstBlockedAt = now
-    rec.mac = mac
-    await saveRotateState()
-    try {
-      console.warn(`[marvis] 风控持续 → 给账号 ${openid.slice(0, 8)} 换了一台虚拟设备（qimei ${q.slice(0, 12)}…）`)
-    } catch {
-      /* 没有 console 就算了 */
-    }
-    return { rotated: true }
-  } catch {
-    return { rotated: false }
-  }
-}
-
-/** 这个账号成功应答了：清掉它的风控计时 */
-export async function clearRiskBlocked(openid) {
-  if (!openid || process.env.NODE_TEST_CONTEXT) return
-  const st = await loadRotateState()
-  if (st[openid]) {
-    delete st[openid]
-    await saveRotateState()
-  }
-}
-
 // ——— 设备级本地冷却（4100404 之后本地挡一段时间，不再打上游）——————
 //
 // 第一次 4100404 冷却 10 分钟；上一轮冷却结束后再次 4100404 → 翻倍（20 / 40 / 80），
-// 封顶 120 分钟；一轮冷却内重复不升级。一次成功应答（或换了新设备）就清零，回到 10 分钟。
+// 封顶 120 分钟；一轮冷却内重复不升级。一次成功应答就清零，回到 10 分钟。
 //
 // 可调：MARVIS_COOLDOWN_FIRST_MIN（默认 10）、MARVIS_COOLDOWN_MAX_MIN（默认 120）、
 //       MARVIS_COOLDOWN_DISABLE=1 关掉本地冷却
@@ -444,7 +325,7 @@ export async function noteRiskCooldown(openid, now = Date.now()) {
   return { ms, until, step }
 }
 
-/** 成功应答（或换了新设备）后清掉这个账号的冷却 */
+/** 成功应答后清掉这个账号的冷却 */
 export async function clearRiskCooldown(openid) {
   if (!openid || cooldownDisabled()) return
   const st = await loadCooldownState()

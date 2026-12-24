@@ -83,6 +83,8 @@ const DEFAULT_OUTPUT = 32_000
  * 每条：`[槽位 id, 显示名, 上下文, 能力]`
  *
  * 2026-12-19 实测：只保留「文本请求 + 带图请求都成功」的槽位。
+ * 2026-12-24 补入实测 200 的槽位：deepseek-v4-flash-official / deepseek-v4-pro-official /
+ * deepseek-v4-flash-volcengine / hy4 / hy4-flash。
  * 显示名 = 槽位名（api.id），不再维护两套名字和旧名别名。
  */
 const TABLE = [
@@ -90,7 +92,12 @@ const TABLE = [
   ["deepseek-v4.1-flash-external", "deepseek-v4.1-flash-external", 1_000_000, { reasoning: true, tools: true, vision: true, efforts: ["low", "high", "max"] }],
   ["deepseek-v4-pro-external", "deepseek-v4-pro-external", 1_000_000, { reasoning: true, tools: true, vision: true, efforts: ["low", "high", "max"] }],
   ["deepseek-v4.1-flash-official", "deepseek-v4.1-flash-official", 1_000_000, { reasoning: true, tools: true, vision: true, efforts: ["low", "high", "max"] }],
+  ["deepseek-v4-flash-official", "deepseek-v4-flash-official", 1_000_000, { reasoning: true, tools: true, vision: true, efforts: ["low", "high", "max"] }],
+  ["deepseek-v4-pro-official", "deepseek-v4-pro-official", 1_000_000, { reasoning: true, tools: true, vision: true, efforts: ["low", "high", "max"] }],
+  ["deepseek-v4-flash-volcengine", "deepseek-v4-flash-volcengine", 1_000_000, { reasoning: true, tools: true, efforts: ["low", "high", "max"] }],
   ["hy3-preview-agent-real", "hy3-preview-agent-real", 1_000_000, { reasoning: true, tools: true, vision: true, efforts: ["low", "high", "max"] }],
+  ["hy4", "hy4", 1_000_000, { reasoning: true, tools: true, vision: true, efforts: ["low", "high", "max"] }],
+  ["hy4-flash", "hy4-flash", 1_000_000, { reasoning: true, tools: true, vision: true, efforts: ["low", "high", "max"] }],
   ["hunyuan-turbos-vision", "hunyuan-turbos-vision", 32_000, { vision: true }],
   ["venus-vision-llm", "venus-vision-llm", 200_000, { reasoning: true, vision: true, efforts: ["low", "high", "max"] }],
   // ── auto ────────────────────────────────────────────────────

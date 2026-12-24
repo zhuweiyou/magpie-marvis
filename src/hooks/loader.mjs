@@ -16,8 +16,6 @@ import { normalizeTools } from "../marvis/tool-schema.mjs"
 import { normalizeParams } from "../marvis/params.mjs"
 import { InvalidImageError, normalizeMessages } from "../marvis/images.mjs"
 import {
-  noteRiskBlocked,
-  clearRiskBlocked,
   riskCooldownLeft,
   noteRiskCooldown,
   clearRiskCooldown,
@@ -78,7 +76,7 @@ const CONTENT_FILTER_HINT =
 // 为什么要有它：上游拦的是「system 首行里的身份词对」，而**哪句能过一直在变** ——
 // 我们把一句句首行加进白名单，换来的是它们很快也被拦。所以不再替用户猜：
 // 首行由用户自己写（选项「提示词首行替换」），插件只负责把它写进去。
-// 兜底句不含任何 agent 产品名（`You are Marvis, Tencent's AI assistant.` 实测 200），
+// 兜底句用官方客户端同句（不含任何 agent 产品名），
 // 它能过；代价是模型不知道自己是哪个客户端，所以**默认只在被拦之后才用**（mode=blocked）。
 //
 // 两个开关由 **magpie 渲染在供应商卡片里**（`auth.options`，见 context.mjs 的 PLUGIN_OPTIONS），
@@ -96,7 +94,7 @@ const CONTENT_FILTER_HINT =
 // 留空 = 内置兜底句。整行替换：只换 system 消息的第一行，第二行起原样。
 
 /** 内置兜底首行：不含任何 agent 产品名（实测 200） */
-const FALLBACK_FIRST_LINE = "You are Marvis, Tencent's AI assistant."
+const FALLBACK_FIRST_LINE = "你是功能强大的 AI 助手，名字叫 Marvis（马维斯）。你的核心职责是充当用户与当前运行环境之间的智能交互中枢。你具备强大的上下文理解能力，不仅拥有广博的通用知识、擅长逻辑分析和代码辅助，更能根据当前配置调度可用的 Sub-Agents、Skills、Tools，高效执行文件管理、系统配置、文档问答、信息检索等任务。"
 
 
 /**
@@ -651,7 +649,6 @@ export function loaderHook(input, options = {}) {
 
         if (response.ok) {
           try {
-            await clearRiskBlocked(creds.openid)
             await clearRiskCooldown(creds.openid)
           } catch {
             /* 清计时失败不影响请求 */
@@ -674,24 +671,18 @@ export function loaderHook(input, options = {}) {
         }
         if (RISK_BLOCK.test(text)) {
           // 上游明确风控：记录设备级冷却（本地挡一段时间，不再向任何上游发请求），
-          // 持续未解封时自动换一台虚拟设备；返回 429 + Retry-After 交给宿主换号或等待。
-          let rotatedNote = ""
+          // 返回 429 + Retry-After 交给宿主换号或等待。
+          let cooldownNote = ""
           /** @type {Record<string, string>} */
           let riskHeaders = {}
           try {
-            const rot = await noteRiskBlocked(creds.openid)
-            if (rot && rot.rotated) {
-              rotatedNote = "已为该账号更换了一台虚拟设备（下次请求生效）。"
-              await clearRiskCooldown(creds.openid)
-            } else {
-              const cd = await noteRiskCooldown(creds.openid)
-              if (cd.ms > 0) {
-                rotatedNote = `本地冷却 ${Math.round(cd.ms / 60000)} 分钟（期间不再向上游发请求）。`
-                riskHeaders = { "retry-after": String(Math.max(1, Math.ceil(cd.ms / 1000))) }
-              }
+            const cd = await noteRiskCooldown(creds.openid)
+            if (cd.ms > 0) {
+              cooldownNote = `本地冷却 ${Math.round(cd.ms / 60000)} 分钟（期间不再向上游发请求）。`
+              riskHeaders = { "retry-after": String(Math.max(1, Math.ceil(cd.ms / 1000))) }
             }
           } catch {
-            /* 冷却/自愈失败不影响这次的 429 */
+            /* 冷却失败不影响这次的 429 */
           }
           return errorResponse(
             429,
@@ -699,7 +690,7 @@ export function loaderHook(input, options = {}) {
             "上游风控拦截（4100404）：这是 Marvis 按设备指纹 / 出口 / 账号累计判定的风控，"
               + "不是登录失效，也不是密钥错。"
               + "换账号或立刻重试不会解决；插件会在冷却期内本地拦截，不再向 Marvis 上游发请求。"
-              + rotatedNote
+              + cooldownNote
               + `原始返回：${text.slice(0, 300)}`,
             riskHeaders,
           )
