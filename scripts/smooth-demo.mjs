@@ -4,6 +4,11 @@
 //   node scripts/smooth-demo.mjs                                       # 默认模型 + 800ms 预算
 //   node scripts/smooth-demo.mjs marvis/hy4 800
 //   node scripts/smooth-demo.mjs marvis/deepseek-v4.1-flash-external 1500
+//   npm run demo:smooth -- marvis/deepseek-v4.1-flash-external 800     # 等价写法
+//
+// 后面两个参数只在调收尾时用得上：
+//   node scripts/smooth-demo.mjs <model> <budgetMs> <catchupEndS> <tailMs>
+//   （tailMs 不传时按 max(400, budgetMs/2) 联动）
 //
 // 做法：对本地 magpie 网关发一次流式请求，用 `body.tee()` 把**同一份字节**分两路 ——
 //   一路原样统计（客户端现在看到的粒度），一路进平滑层（开着这个开关后看到的粒度）。
@@ -15,7 +20,7 @@ const GATEWAY = process.env.MAGPIE_GATEWAY ?? "http://127.0.0.1:3425/v1/chat/com
 const model = process.argv[2] ?? "marvis/deepseek-v4.1-flash-external"
 const budgetMs = Number(process.argv[3] ?? 800)
 const catchupEndS = Number(process.argv[4] ?? 0.4)
-const tailMs = Number(process.argv[5] ?? 400)
+const tailMs = Number(process.argv[5] ?? Math.max(400, Math.round(budgetMs / 2)))
 const PROMPT = "写 500 字中文散文，主题是深夜末班地铁上的陌生人。直接正文，不要标题、不要列表、不要解释。"
 
 /** 流式计数器：把字节流切成行，只数 delta.content 的字数（半行留到下次，避免重复计数） */

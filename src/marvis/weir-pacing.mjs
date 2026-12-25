@@ -3,6 +3,7 @@
 // 算法来自社区项目 weir（Smooth streaming text for LLM chat UIs）：
 //   https://github.com/VII-Cae/weir-smoothstreaming
 //   MIT License © 2026 VII-Cae (VII)
+//   完整的许可声明见同目录 THIRD-PARTY.md
 // 这里只搬了它的**积压比例速率**这一条公式（并去掉了 DOM / requestAnimationFrame 部分，
 // 因为我们要跑在 Node 的 SSE 流里，没有浏览器）：
 //

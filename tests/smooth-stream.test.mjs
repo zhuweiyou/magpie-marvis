@@ -8,16 +8,22 @@
 
 import test from "node:test"
 import assert from "node:assert/strict"
-import { isEventStream, smoothStream } from "../src/marvis/smooth-stream.mjs"
+import { isEventStream, smoothSetting, smoothStream } from "../src/marvis/smooth-stream.mjs"
 
 const encoder = new TextEncoder()
 
-function sseResponse(pieces, { gapMs = 0 } = {}) {
+function sseResponse(pieces, { gapMs = 0, failWith = null } = {}) {
   const stream = new ReadableStream({
     async start(controller) {
       for (const piece of pieces) {
         if (gapMs > 0) await new Promise((resolve) => setTimeout(resolve, gapMs))
         controller.enqueue(encoder.encode(piece))
+      }
+      if (failWith) {
+        // 先让正文到达，再让上游出错 —— 模拟连接中途断掉（而不是一开始就连不上）
+        if (gapMs > 0) await new Promise((resolve) => setTimeout(resolve, gapMs))
+        controller.error(failWith)
+        return
       }
       controller.close()
     },
@@ -35,6 +41,20 @@ function roleEvent() {
 
 function finishEvent() {
   return `data: ${JSON.stringify({ id: "x", object: "chat.completion.chunk", created: 1, model: "m", choices: [{ index: 0, delta: {}, finish_reason: "stop" }] })}\n\n`
+}
+
+/** 正文和 finish_reason 挤在同一条事件里（上游偶尔就是这么 flush 的） */
+function contentWithFinish(content) {
+  return `data: ${JSON.stringify({ id: "x", object: "chat.completion.chunk", created: 1, model: "m", choices: [{ index: 0, delta: { content }, finish_reason: "stop" }] })}\n\n`
+}
+
+/** n>1：第 index 号候选的正文 */
+function choiceChunk(content, index, finish = null) {
+  return `data: ${JSON.stringify({ id: "x", object: "chat.completion.chunk", created: 1, model: "m", choices: [{ index, delta: { content }, finish_reason: finish }] })}\n\n`
+}
+
+function usageEvent() {
+  return `data: ${JSON.stringify({ id: "x", object: "chat.completion.chunk", created: 1, model: "m", choices: [], usage: { prompt_tokens: 1, completion_tokens: 2, total_tokens: 3 } })}\n\n`
 }
 
 const DONE = "data: [DONE]\n\n"
@@ -65,7 +85,7 @@ function events(text) {
     })
 }
 
-const FAST = { frameMs: 4, budgetMs: 40, tailFrames: 2, windowMs: 120, creditCap: 2 }
+const FAST = { frameMs: 4, budgetMs: 40, tailMs: 60 }
 
 test("smoothStream: 正文一个字不丢、顺序不变", async () => {
   const parts = [roleEvent(), chunk("深夜的城市地铁，"), chunk("像一条被灯光轻轻撑开的河。"), finishEvent(), DONE]
@@ -140,4 +160,104 @@ test("smoothStream: 没有 body 的响应原样返回", () => {
   const response = new Response(null, { status: 204, headers: { "content-type": "text/event-stream" } })
   assert.equal(isEventStream(response), false)
   assert.equal(smoothStream(response), response)
+})
+
+test("smoothStream: 正文和 finish_reason 在同一条事件里也要摊开", async () => {
+  // 上游偶尔把「最后一块正文 + finish_reason」打包成一条事件。之前这里走 drainNow，
+  // 整块一口气砸出去，等于最后一段没平滑 —— 这是那个洞的回归。
+  const text = "丙".repeat(60)
+  const list = events(await smoothStream(sseResponse([roleEvent(), contentWithFinish(text)], { gapMs: 6 }), FAST).text())
+  const contentEvents = list.filter((e) => e.kind === "content")
+  assert.ok(contentEvents.length > 3, `应该被摊成多帧，实际 ${contentEvents.length} 段`)
+  assert.equal(contentEvents.map((e) => e.text).join(""), text)
+  assert.ok(list.map((e) => e.kind).lastIndexOf("content") < list.findIndex((e) => e.kind === "finish"))
+})
+
+test("smoothStream: 收尾后的 usage 事件不会把缓冲一次性倒掉", async () => {
+  const text = "丁".repeat(200)
+  const list = events(
+    await smoothStream(sseResponse([roleEvent(), chunk(text), finishEvent(), usageEvent(), DONE], { gapMs: 6 }), {
+      frameMs: 4,
+      budgetMs: 800,
+      tailMs: 60,
+    }).text(),
+  )
+  const contentEvents = list.filter((e) => e.kind === "content")
+  assert.ok(contentEvents.length > 3, `usage 不该绕过节奏，实际 ${contentEvents.length} 段`)
+  assert.equal(contentEvents.map((e) => e.text).join(""), text)
+  const kinds = list.map((e) => e.kind)
+  assert.ok(kinds.lastIndexOf("content") < kinds.indexOf("finish"), "finish 必须晚于最后一段正文")
+  assert.ok(kinds.lastIndexOf("meta") > kinds.indexOf("finish"), "usage 要跟着 finish 一起排队")
+})
+
+test("smoothStream: 只有 [DONE]、没有 finish_reason 也受收尾硬上限约束", async () => {
+  // 上游只发 [DONE]（或者代理把 finish_reason 吞了）时，之前没有收尾时钟，
+  // 400 字要按指数尾巴滴两秒多。现在 [DONE] / 正常结束都会起时钟。
+  const started = performance.now()
+  const text = await smoothStream(sseResponse([roleEvent(), chunk("戊".repeat(400)), DONE]), {
+    frameMs: 4,
+    budgetMs: 800,
+    tailMs: 120,
+  }).text()
+  const elapsed = performance.now() - started
+  const list = events(text)
+  assert.equal(list.at(-1).kind, "done")
+  assert.equal(list.filter((e) => e.kind === "content").map((e) => e.text).join(""), "戊".repeat(400))
+  assert.ok(elapsed < 900, `400 字收尾用了 ${Math.round(elapsed)}ms，硬上限没生效`)
+})
+
+test("smoothStream: 上游中途断流以 error 收尾，不伪装成正常结束", async () => {
+  const boom = new Error("upstream boom")
+  const started = performance.now()
+  const response = smoothStream(
+    sseResponse([roleEvent(), chunk("己".repeat(200))], { gapMs: 10, failWith: boom }),
+    { frameMs: 4, budgetMs: 800, tailMs: 400 },
+  )
+  await assert.rejects(() => response.text(), /upstream boom/)
+  const elapsed = performance.now() - started
+  assert.ok(elapsed < 900, `断流后拖了 ${Math.round(elapsed)}ms 才把错误交给宿主`)
+})
+
+test("smoothStream: n>1 时别的候选不会被并到 index 0", async () => {
+  const parts = [
+    choiceChunk("A1", 0),
+    choiceChunk("B1", 1),
+    choiceChunk("A2", 0, "stop"),
+    choiceChunk("B2", 1, "stop"),
+    DONE,
+  ]
+  const list = events(await smoothStream(sseResponse(parts, { gapMs: 6 }), FAST).text())
+  const content = list.filter((e) => e.kind === "content")
+  const byIndex = new Map()
+  for (const event of content) {
+    const index = event.json.choices[0].index
+    byIndex.set(index, (byIndex.get(index) ?? "") + event.text)
+  }
+  assert.equal(byIndex.get(0), "A1A2")
+  assert.equal(byIndex.get(1), "B1B2")
+})
+
+test("smoothStream: emoji / 代理对不会被切坏", async () => {
+  const text = "👨‍👩‍👧‍👦🌏🎉".repeat(10)
+  const list = events(await smoothStream(sseResponse([roleEvent(), chunk(text), finishEvent(), DONE], { gapMs: 4 }), FAST).text())
+  const joined = list.filter((e) => e.kind === "content").map((e) => e.text).join("")
+  assert.equal(joined, text)
+  assert.ok(!/[\uD800-\uDBFF](?![\uDC00-\uDFFF])/.test(joined), "不能出现孤立代理对")
+})
+
+test("smoothSetting: env 优先，别名先于数字解析（MARVIS_SMOOTH=1 是默认预算）", () => {
+  const withOption = (value) => ({ magpie: { option: (provider, key) => (provider === "marvis" && key === "smooth_stream" ? value : undefined) } })
+  // 别名：1 / on / true 都是「开 + 默认预算」，不能被 Number() 吃成 1ms
+  for (const env of ["1", "on", "true", "yes"]) {
+    assert.deepEqual(smoothSetting({}, { env }), { enabled: true }, `${env} 应该是默认预算`)
+  }
+  for (const env of ["off", "0", "false", "no"]) {
+    assert.deepEqual(smoothSetting(withOption(true), { env }), { enabled: false }, `${env} 应该压过开关`)
+  }
+  assert.deepEqual(smoothSetting({}, { env: "800" }), { enabled: true, budgetMs: 800 })
+  // 没有 env 时看供应商卡片上的开关；没有 option() 就当默认关
+  assert.deepEqual(smoothSetting(withOption(true), { env: "" }), { enabled: true })
+  assert.deepEqual(smoothSetting(withOption(false), { env: "" }), { enabled: false })
+  assert.deepEqual(smoothSetting({}, { env: "" }), { enabled: false })
+  assert.deepEqual(smoothSetting({ magpie: { option: () => { throw new Error("old magpie") } } }, { env: "" }), { enabled: false })
 })

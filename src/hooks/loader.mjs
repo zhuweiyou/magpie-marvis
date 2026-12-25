@@ -15,7 +15,7 @@ import { ImageError, generateImages } from "../marvis/image.mjs"
 import { normalizeTools } from "../marvis/tool-schema.mjs"
 import { normalizeParams } from "../marvis/params.mjs"
 import { InvalidImageError, normalizeMessages } from "../marvis/images.mjs"
-import { smoothStream } from "../marvis/smooth-stream.mjs"
+import { smoothSetting, smoothStream } from "../marvis/smooth-stream.mjs"
 import {
   riskCooldownLeft,
   noteRiskCooldown,
@@ -143,40 +143,6 @@ function firstLineOption(input, options) {
   const blocked = switched("first_line_fallback", true)
   const mode = always ? "always" : blocked ? "blocked" : "off"
   return { mode, text }
-}
-
-/**
- * 读「流式平滑」开关。
- *
- * 上游不是逐 token flush，而是攒到 ~4KB 才发一片：正文每 1.3~1.8 秒才到 100~160 字，
- * 客户端拿到的粒度就是「停一下、蹦一段」（见 src/marvis/smooth-stream.mjs 文件头）。
- * 这层把**已经收到的正文**按打字机节奏放出去，代价只有尾部最多晚 `budgetMs`（默认 800ms）。
- *
- * 优先级：
- *   `MARVIS_SMOOTH=off|0`           → 关（本地调试用，压过插件开关）
- *   `MARVIS_SMOOTH=800`             → 开，滞后预算 800ms
- *   `MARVIS_SMOOTH=on|1|true`       → 开，默认预算
- *   插件选项 `smooth_stream`（布尔）  → 用户在供应商卡片里点的那一下，默认关
- *
- * @param {any} input magpie 给插件的 input（`input.magpie.option` 在里面）
- * @returns {{ enabled: boolean, budgetMs?: number }}
- */
-function smoothOption(input) {
-  const env = String(process.env.MARVIS_SMOOTH ?? "").trim().toLowerCase()
-  if (env) {
-    if (env === "off" || env === "0" || env === "false" || env === "no") return { enabled: false }
-    const ms = Number(env)
-    if (Number.isFinite(ms) && ms > 0) return { enabled: true, budgetMs: ms }
-    if (env === "on" || env === "1" || env === "true" || env === "yes") return { enabled: true }
-  }
-  let on = false
-  try {
-    const value = input?.magpie?.option?.(PROVIDER, "smooth_stream")
-    if (typeof value === "boolean") on = value
-  } catch {
-    /* 老 magpie 没有 option()，按默认（关） */
-  }
-  return { enabled: on }
 }
 
 /**
@@ -562,15 +528,23 @@ export function loaderHook(input, options = {}) {
           return fetch(url, { ...init, body: payload, headers: merged })
         }
 
-        /** 上游给流式响应时带的是 text/plain，但 body 是标准 SSE —— 归一化 content-type */
+        /**
+         * 上游给流式响应时带的是 text/plain，但 body 是标准 SSE —— 归一化 content-type。
+         *
+         * ⚠ 顺手把 `content-length` / `content-encoding` 删掉：fetch 已经把 body 解压了、
+         *   也可能被下面的平滑层重新切片，这两个头继续留着就是错的（长度对不上、
+         *   编码声明和实际字节不一致）。和请求侧改 body 时的处理保持一致。
+         */
         const normalizeStreaming = (res) => {
           const ct = res.headers.get("content-type") ?? ""
-          if (res.body && !/event-stream/i.test(ct)) {
-            const headers = new Headers(res.headers)
-            headers.set("content-type", "text/event-stream; charset=utf-8")
-            return new Response(res.body, { status: res.status, headers })
-          }
-          return res
+          const retype = Boolean(res.body) && !/event-stream/i.test(ct)
+          const relength = res.headers.has("content-length") || res.headers.has("content-encoding")
+          if (!retype && !relength) return res
+          const headers = new Headers(res.headers)
+          headers.delete("content-length")
+          headers.delete("content-encoding")
+          if (retype) headers.set("content-type", "text/event-stream; charset=utf-8")
+          return new Response(res.body, { status: res.status, headers })
         }
 
         /**
@@ -582,7 +556,8 @@ export function loaderHook(input, options = {}) {
           if (next === json) return null // 三处都找不到 system 文本，无从下手
           try {
             const retry = await callUpstream(JSON.stringify(next))
-            return retry.ok ? normalizeStreaming(retry) : null
+            // 重试成功的这一条也要过同一层包装，否则「被拦过就忽然不平滑」
+            return retry.ok ? maybeSmooth(normalizeStreaming(retry)) : null
           } catch {
             return null
           }
@@ -672,6 +647,23 @@ export function loaderHook(input, options = {}) {
           return modelUnavailableResponse(unavailableModel)
         }
 
+        /**
+         * 流式平滑（默认关，见 src/marvis/smooth-stream.mjs）—— 只对 **chat/completions 的
+         * 流式请求**生效：
+         *   · `/messages`（Anthropic）与 `/responses` 的 delta 形状不是 `choices[].delta.content`，
+         *     这一层不认，硬包只会白白多一遍分帧解析；
+         *   · 非流式响应没有可平滑的时间轴。
+         * 403 兜底重试成功的响应也走这里（否则「被拦过一次就忽然不平滑」）。
+         */
+        const maybeSmooth = (res) => {
+          if (!/\/chat\/completions\b(?!\/)/.test(url)) return res
+          const streaming = requestJson?.stream === true || String(requestJson?.stream ?? "") === "true"
+          if (!streaming) return res
+          const smooth = smoothSetting(input, { provider: PROVIDER })
+          if (!smooth.enabled) return res
+          return smoothStream(res, smooth.budgetMs ? { budgetMs: smooth.budgetMs } : {})
+        }
+
         let response
         try {
           response = await callUpstream(body)
@@ -688,15 +680,7 @@ export function loaderHook(input, options = {}) {
           } catch {
             /* 清计时失败不影响请求 */
           }
-          const normalized = normalizeStreaming(response)
-          // 流式平滑（默认关）：只对「客户端要流」生效。回调里的 tool_calls / finish_reason /
-          // [DONE] 不受影响，所以 agent 的「流结束就继续」不会被这层拖慢。
-          const smooth = smoothOption(input)
-          const wantsStream = requestJson?.stream === true || String(requestJson?.stream ?? "") === "true"
-          if (smooth.enabled && wantsStream) {
-            return smoothStream(normalized, smooth.budgetMs ? { budgetMs: smooth.budgetMs } : {})
-          }
-          return normalized
+          return maybeSmooth(normalizeStreaming(response))
         }
 
         // —— 错误分流：只读 **错误** 的 body（成功响应绝不读，见文件头 ⚠）——

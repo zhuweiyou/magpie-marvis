@@ -158,13 +158,13 @@ export const PLUGIN_OPTIONS = Object.freeze([
   Object.freeze({
     key: "smooth_stream",
     label: "Smooth the stream into typewriter pacing",
-    labels: { zh: "流式平滑：把上游的块摊平成打字机节奏（尾部最多晚 ~0.8 秒）" },
+    labels: { zh: "流式平滑：把上游的块摊平成打字机节奏（显示约落后 0.8 秒，结束最多再多等 0.4 秒）" },
     default: false,
     placement: "top",
     confirm:
-      "Upstream sends text in ~4KB blocks. This re-paces the body text locally: the last characters of a reply can appear up to about 0.8s later. Tool calls and the end of the stream are not delayed.",
+      "Upstream sends the body text in ~4KB blocks. This re-paces it locally: the text runs about 0.8s behind, and a reply can finish up to ~0.4s later. Tool calls are not delayed. Only streaming chat/completions requests are affected.",
     confirms: {
-      zh: "上游正文是一块一块给的。这层只在本地把正文按打字机节奏重发：一段回复的最后几个字最多晚约 0.8 秒出现；工具调用和流结束不受影响。",
+      zh: "上游正文是一块一块给的。这层只在本地把正文按打字机节奏重发：显示大约落后 0.8 秒，回复结束最多再多等约 0.4 秒；工具调用不受延迟影响；只对 chat/completions 的流式请求生效。",
     },
   }),
 ])

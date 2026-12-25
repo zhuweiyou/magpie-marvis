@@ -88,17 +88,24 @@ curl -s http://127.0.0.1:3425/v1/images/generations \
 
 想要打字机手感，在供应商卡片上打开 **流式平滑**（默认关）。它在插件里把**已经收到的正文**重新按节奏放出去：
 
-- 常态滞后的时间常数默认 800ms（调大更顺、也更晚）；收尾另有 400ms **硬上限**：看到 `finish_reason` 后最多这么久把缓冲放完，不会让 agent 等；
-- 只动 `choices[].delta.content`：`role` / `tool_calls` / `finish_reason` / `usage` / `[DONE]` 原样透传；
+- 常态滞后的时间常数默认 800ms（调大更顺、也更晚）；收尾有**硬上限**：进入收尾（`finish_reason`、`[DONE]` 或上游正常结束）后最多再把缓冲摊 `max(400ms, 预算 ÷ 2)`，不会让 agent 等；
+- 只动 `choices[].delta.content`：`role` / `tool_calls` / `finish_reason` / `usage` / `[DONE]` 原样透传，工具调用不排队；
+- 只对 `chat/completions` 的流式请求生效；`/messages`（Anthropic）与 `/responses` 的 delta 形状不同，这层不认，原样放行；
+- 上游中途断流不会被伪装成「正常结束」：流以 error 收尾，宿主可以重试（已经显示出去的正文不受影响，缓冲里没放完的按截断处理）；
 - 实测（同一份上游字节 tee 两路）：100ms 窗口里有新字 **16~26% → 78~85%**，每次出现的字数 p50 **64~77 → 2**，最后一个字晚约 0.4 秒。
 
-本地调试：`MARVIS_SMOOTH=800`（毫秒预算，`off` 关闭，优先于开关）。想看 A/B：
+本地调试用 `MARVIS_SMOOTH`（**优先于**供应商卡片上的开关）：
+
+- `off` / `0` 关；`on` / `1` / `true` 开，用默认预算；数字（如 `800`）开，并把这个数当预算（毫秒）。
+
+想看 A/B（需要本地 magpie 网关）：
 
 ```bash
-node scripts/smooth-demo.mjs marvis/deepseek-v4.1-flash-external 800
+npm run demo:smooth -- marvis/deepseek-v4.1-flash-external 800
+# 等价于 node scripts/smooth-demo.mjs <model> [budgetMs] [catchupEndS] [tailMs]
 ```
 
-想去掉这一层：删 `src/marvis/smooth-stream.mjs` 和 `src/marvis/weir-pacing.mjs`，把 `loader.mjs` 里那处 `smoothStream(...)` 换回 `normalized`，再删 `context.mjs` 里的 `smooth_stream` 选项即可（没有别处引用）。
+想去掉这一层：删 `src/marvis/smooth-stream.mjs`、`src/marvis/weir-pacing.mjs`、`src/marvis/THIRD-PARTY.md`、两个测试文件和 `scripts/smooth-demo.mjs`，再去掉 `loader.mjs` 顶部的 `import { smoothSetting, smoothStream }` 与 `maybeSmooth` 那一段、`context.mjs` 里的 `smooth_stream` 选项、`package.json` 里的 `demo:smooth`（没有别处引用）。
 
 ## 常见问题
 
