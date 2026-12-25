@@ -41,7 +41,7 @@
 import { execFile, spawn } from "node:child_process"
 import { access, mkdtemp, rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
-import { join } from "node:path"
+import { join, posix } from "node:path"
 import { createServer } from "node:net"
 import { promisify } from "node:util"
 
@@ -73,6 +73,20 @@ const WIN_EXES = [
   "UCBrowser.exe",
   "Quark.exe",
   "msedge.exe",
+]
+
+/** Linux 可执行文件名 → 显示名（按优先级；显示名与 macOS 分支一致） */
+const LINUX_BROWSERS = [
+  ["google-chrome", "Chrome"],
+  ["google-chrome-stable", "Chrome"],
+  ["chromium", "Chromium"],
+  ["chromium-browser", "Chromium"],
+  ["brave-browser", "Brave"],
+  ["brave", "Brave"],
+  ["vivaldi-stable", "Vivaldi"],
+  ["vivaldi", "Vivaldi"],
+  ["microsoft-edge-stable", "Edge"],
+  ["microsoft-edge", "Edge"],
 ]
 
 /**
@@ -235,13 +249,35 @@ export async function browserCandidates({ platform = process.platform, env = pro
     ].map(([name, path]) => ({ name, path }))
   }
 
-  return [
-    ["Chrome", join(h, ".config/google-chrome/chrome")],
-    ["Chromium", join(h, ".config/chromium/chrome")],
-    ["Brave", join(h, ".config/BraveSoftware/Brave-Browser/brave")],
-    ["Vivaldi", join(h, ".config/vivaldi/vivaldi")],
-    ["Edge", join(h, ".config/microsoft-edge/msedge")],
-  ].map(([name, path]) => ({ name, path }))
+  // Linux：浏览器可执行文件在 PATH（/usr/bin/chromium 等）、/opt、snap 或 flatpak 下；
+  // `~/.config/<浏览器>/` 是 profile 目录，不是可执行文件，不能当候选。
+  const list = []
+  const pathDirs = String(env.PATH ?? "").split(":").filter(Boolean)
+  for (const [exe, name] of LINUX_BROWSERS) {
+    for (const dir of pathDirs) add(list, name, posix.join(dir, exe))
+  }
+  for (const [name, path] of [
+    ["Chrome", "/opt/google/chrome/google-chrome"],
+    ["Chrome", "/opt/google/chrome/chrome"],
+    ["Brave", "/opt/brave.com/brave/brave-browser"],
+    ["Vivaldi", "/opt/vivaldi/vivaldi"],
+    ["Edge", "/opt/microsoft/msedge/microsoft-edge"],
+    ["Chromium", "/snap/bin/chromium"],
+    ["Chrome", "/snap/bin/google-chrome"],
+  ]) {
+    add(list, name, path)
+  }
+  for (const [name, id] of [
+    ["Chrome", "com.google.Chrome"],
+    ["Chromium", "org.chromium.Chromium"],
+    ["Brave", "com.brave.Browser"],
+    ["Vivaldi", "com.vivaldi.Vivaldi"],
+    ["Edge", "com.microsoft.Edge"],
+  ]) {
+    add(list, name, `/var/lib/flatpak/exports/bin/${id}`)
+    if (h) add(list, name, posix.join(h, ".local/share/flatpak/exports/bin", id))
+  }
+  return dedupe(list)
 }
 
 function dedupe(list) {

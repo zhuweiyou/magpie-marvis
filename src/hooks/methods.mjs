@@ -214,6 +214,22 @@ function manualPasteLogin(loginType, label, instructions) {
           // ⚠ 先确认里面真有 code，再动 registry：空输入/贴错东西时不许把这次登录作废，
           //   否则用户连一次重试的机会都没有（维护者 #9 评审第 1 点）
           if (!extractCode(pasted)) {
+            // 浏览器直接打开回调地址（没带设备 guid）会显示 -109 的 JSON —— 那是页面正文，不是地址
+            let pageJson = null
+            if (pasted.trim().startsWith("{")) {
+              try {
+                pageJson = JSON.parse(pasted)
+              } catch {
+                /* 不是 JSON，按普通错误处理 */
+              }
+            }
+            if (pageJson && typeof pageJson === "object" && typeof pageJson.code === "number") {
+              throw new Error(
+                "你粘贴的是浏览器页面上的 JSON 正文，不是回调地址。" +
+                  "浏览器直接打开回调地址（没带设备 guid）时显示 -109 RC_PARAMS_INVALID 是正常的；" +
+                  "请把地址栏里那条完整的 `…marvis_oauth?login_type=…&code=…&state=…` 地址整条复制再粘贴。",
+              )
+            }
             throw new Error(
               "粘贴的内容里没有 code：请把地址栏里那条 `…marvis_oauth?login_type=…&code=…&state=…` 整条复制。",
             )
@@ -263,15 +279,17 @@ export function methods() {
       "QC",
       "QQ 登录（粘贴回调地址）",
       "1) 会用你自己的浏览器打开 QQ 授权页（手机扫码也行）\n" +
-        "2) 登录并确认授权后，浏览器停在 `yybadaccess.3g.qq.com/…marvis_oauth?login_type=QC&code=…`\n" +
-        "3) 把地址栏那条地址整条复制，粘贴到下面的输入框",
+        "2) 登录并确认授权后，浏览器停在 `yybadaccess.3g.qq.com/…marvis_oauth?login_type=QC&code=…`；" +
+        "页面显示 {\"code\":-109,\"msg\":\"RC_PARAMS_INVALID\"…} 是正常的（浏览器请求不带设备 guid），不用管\n" +
+        "3) 把地址栏里那条地址整条复制（不是页面上的 JSON 文字），粘贴到下面的输入框",
     ),
     manualPasteLogin(
       "WX",
       "微信登录（粘贴回调地址）",
       "1) 会用你自己的浏览器打开微信扫码页（手机扫码即可）\n" +
-        "2) 扫码确认后，浏览器停在 `yybadaccess.3g.qq.com/…marvis_oauth?login_type=WX&code=…`\n" +
-        "3) 把地址栏那条地址整条复制，粘贴到下面的输入框",
+        "2) 扫码确认后，浏览器停在 `yybadaccess.3g.qq.com/…marvis_oauth?login_type=WX&code=…`；" +
+        "页面显示 {\"code\":-109,\"msg\":\"RC_PARAMS_INVALID\"…} 是正常的（浏览器请求不带设备 guid），不用管\n" +
+        "3) 把地址栏里那条地址整条复制（不是页面上的 JSON 文字），粘贴到下面的输入框",
     ),
   ]
 }
