@@ -55,6 +55,7 @@
     "access": "public"
   },
   "scripts": {
-    "test": "node --test"
+    "test": "node --test",
+    "demo:smooth": "node scripts/smooth-demo.mjs"
   }
 }

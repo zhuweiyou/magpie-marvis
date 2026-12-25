@@ -80,6 +80,26 @@ curl -s http://127.0.0.1:3425/v1/images/generations \
 - 不支持 `/images/edits`（返回 400）；Magpie Image 的 `reference_images` 编辑/合成也不可用
 - 在对话里选 `marvis-image` 会返回本地 404（提示去「生图模型」里选）
 
+## 流式输出是一块一块的
+
+上游不是逐 token flush，而是攒到 ~4KB 才发一片（直连实测 read 大小扎堆 4090 / 4096B）：正文每 1.1~1.8 秒才到 100~170 字。客户端拿到的粒度就是「停一下、蹦一段」，任何 UI 都做不出逐字效果 —— 数据里就没有那个粒度。
+
+这不是插件或 magpie 的缓冲：同一条网络、同一个网关跑别的供应商，是每 10ms 一个 delta。
+
+想要打字机手感，在供应商卡片上打开 **流式平滑**（默认关）。它在插件里把**已经收到的正文**重新按节奏放出去：
+
+- 常态滞后的时间常数默认 800ms（调大更顺、也更晚）；收尾另有 400ms **硬上限**：看到 `finish_reason` 后最多这么久把缓冲放完，不会让 agent 等；
+- 只动 `choices[].delta.content`：`role` / `tool_calls` / `finish_reason` / `usage` / `[DONE]` 原样透传；
+- 实测（同一份上游字节 tee 两路）：100ms 窗口里有新字 **16~26% → 78~85%**，每次出现的字数 p50 **64~77 → 2**，最后一个字晚约 0.4 秒。
+
+本地调试：`MARVIS_SMOOTH=800`（毫秒预算，`off` 关闭，优先于开关）。想看 A/B：
+
+```bash
+node scripts/smooth-demo.mjs marvis/deepseek-v4.1-flash-external 800
+```
+
+想去掉这一层：删 `src/marvis/smooth-stream.mjs` 和 `src/marvis/weir-pacing.mjs`，把 `loader.mjs` 里那处 `smoothStream(...)` 换回 `normalized`，再删 `context.mjs` 里的 `smooth_stream` 选项即可（没有别处引用）。
+
 ## 常见问题
 
 - **`403 risk_blocked`（4100404）**：上游设备级风控拦截，不是登录失效。插件之后会在本地冷却（10 → 20 → 40 → 80 → 120 分钟），冷却期内不再向上游发请求；冷却结束后也别连续重试。上游的设备级封禁可能持续很久，建议在供应商设置里把每分钟请求数（maxRPM）设为 20 左右。

@@ -155,6 +155,18 @@ export const PLUGIN_OPTIONS = Object.freeze([
       zh: "之后每个请求的 system 首行都会被换掉，包括本来能正常通过的那些。",
     },
   }),
+  Object.freeze({
+    key: "smooth_stream",
+    label: "Smooth the stream into typewriter pacing",
+    labels: { zh: "流式平滑：把上游的块摊平成打字机节奏（尾部最多晚 ~0.8 秒）" },
+    default: false,
+    placement: "top",
+    confirm:
+      "Upstream sends text in ~4KB blocks. This re-paces the body text locally: the last characters of a reply can appear up to about 0.8s later. Tool calls and the end of the stream are not delayed.",
+    confirms: {
+      zh: "上游正文是一块一块给的。这层只在本地把正文按打字机节奏重发：一段回复的最后几个字最多晚约 0.8 秒出现；工具调用和流结束不受影响。",
+    },
+  }),
 ])
 
 /** 已确认会持续失败、必须在本地拦截的模型 ID；其他旧槽位仍由上游判定。 */

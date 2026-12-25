@@ -15,6 +15,7 @@ import { ImageError, generateImages } from "../marvis/image.mjs"
 import { normalizeTools } from "../marvis/tool-schema.mjs"
 import { normalizeParams } from "../marvis/params.mjs"
 import { InvalidImageError, normalizeMessages } from "../marvis/images.mjs"
+import { smoothStream } from "../marvis/smooth-stream.mjs"
 import {
   riskCooldownLeft,
   noteRiskCooldown,
@@ -142,6 +143,40 @@ function firstLineOption(input, options) {
   const blocked = switched("first_line_fallback", true)
   const mode = always ? "always" : blocked ? "blocked" : "off"
   return { mode, text }
+}
+
+/**
+ * 读「流式平滑」开关。
+ *
+ * 上游不是逐 token flush，而是攒到 ~4KB 才发一片：正文每 1.3~1.8 秒才到 100~160 字，
+ * 客户端拿到的粒度就是「停一下、蹦一段」（见 src/marvis/smooth-stream.mjs 文件头）。
+ * 这层把**已经收到的正文**按打字机节奏放出去，代价只有尾部最多晚 `budgetMs`（默认 800ms）。
+ *
+ * 优先级：
+ *   `MARVIS_SMOOTH=off|0`           → 关（本地调试用，压过插件开关）
+ *   `MARVIS_SMOOTH=800`             → 开，滞后预算 800ms
+ *   `MARVIS_SMOOTH=on|1|true`       → 开，默认预算
+ *   插件选项 `smooth_stream`（布尔）  → 用户在供应商卡片里点的那一下，默认关
+ *
+ * @param {any} input magpie 给插件的 input（`input.magpie.option` 在里面）
+ * @returns {{ enabled: boolean, budgetMs?: number }}
+ */
+function smoothOption(input) {
+  const env = String(process.env.MARVIS_SMOOTH ?? "").trim().toLowerCase()
+  if (env) {
+    if (env === "off" || env === "0" || env === "false" || env === "no") return { enabled: false }
+    const ms = Number(env)
+    if (Number.isFinite(ms) && ms > 0) return { enabled: true, budgetMs: ms }
+    if (env === "on" || env === "1" || env === "true" || env === "yes") return { enabled: true }
+  }
+  let on = false
+  try {
+    const value = input?.magpie?.option?.(PROVIDER, "smooth_stream")
+    if (typeof value === "boolean") on = value
+  } catch {
+    /* 老 magpie 没有 option()，按默认（关） */
+  }
+  return { enabled: on }
 }
 
 /**
@@ -653,7 +688,15 @@ export function loaderHook(input, options = {}) {
           } catch {
             /* 清计时失败不影响请求 */
           }
-          return normalizeStreaming(response)
+          const normalized = normalizeStreaming(response)
+          // 流式平滑（默认关）：只对「客户端要流」生效。回调里的 tool_calls / finish_reason /
+          // [DONE] 不受影响，所以 agent 的「流结束就继续」不会被这层拖慢。
+          const smooth = smoothOption(input)
+          const wantsStream = requestJson?.stream === true || String(requestJson?.stream ?? "") === "true"
+          if (smooth.enabled && wantsStream) {
+            return smoothStream(normalized, smooth.budgetMs ? { budgetMs: smooth.budgetMs } : {})
+          }
+          return normalized
         }
 
         // —— 错误分流：只读 **错误** 的 body（成功响应绝不读，见文件头 ⚠）——
