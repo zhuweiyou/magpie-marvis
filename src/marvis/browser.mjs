@@ -349,6 +349,51 @@ async function getJson(url, timeoutMs = 3000) {
 }
 
 /**
+ * Linux 上额外的启动参数。
+ *  · `--disable-dev-shm-usage`：容器 / 小内存 VM 的 /dev/shm 往往只有 64MB，Chrome 会直接崩；
+ *  · `--no-sandbox`：以 root 运行时 Chrome 拒绝启动（"Running as root without --no-sandbox
+ *    is not supported"），Docker / NAS 里跑 magpie 很常见。
+ */
+export function linuxRunFlags({
+  platform = process.platform,
+  uid = typeof process.getuid === "function" ? process.getuid() : undefined,
+} = {}) {
+  if (platform !== "linux") return []
+  const flags = ["--disable-dev-shm-usage"]
+  if (uid === 0) flags.push("--no-sandbox")
+  return flags
+}
+
+/** 隔离浏览器的完整启动参数（纯函数，方便单测核对 Linux root / 非 root 的差异） */
+export function isolatedLoginArgs({
+  port,
+  profile,
+  platform = process.platform,
+  uid = typeof process.getuid === "function" ? process.getuid() : undefined,
+} = {}) {
+  return [
+    `--remote-debugging-port=${port}`,
+    `--user-data-dir=${profile}`,
+    // 一次性全新 profile：没有历史 Cookie / 扩展 / 同步
+    "--no-first-run",
+    "--no-default-browser-check",
+    "--disable-extensions",
+    "--disable-background-networking",
+    "--disable-sync",
+    ...linuxRunFlags({ platform, uid }),
+    // 去掉自动化痕迹。⚠ 不用 `--disable-blink-features=AutomationControlled` ——
+    //   它会在地址栏下面挂一条「你使用的是不受支持的命令行标记」警告条，很扎眼。
+    //   `navigator.webdriver` 改用 CDP 的 `Page.addScriptToEvaluateOnNewDocument` 抹掉。
+    "--exclude-switches=enable-automation",
+    `--user-agent=${CHROME_UA}`,
+    "--lang=zh-CN",
+    // ⚠ 必须先开 about:blank：钩子（Fetch.enable / setExtraHTTPHeaders）要在
+    //   导航**之前**装好，否则首次请求漏过去，拦截永远不触发。
+    "about:blank",
+  ]
+}
+
+/**
  * 打开受控浏览器，在**请求阶段**拦下登录回调，返回那个回调地址。
  *
  * 返回值里的 `body` 恒为空串（除非走了兼容兜底）：回调请求根本没发出去，
@@ -384,29 +429,17 @@ export async function openIsolatedLogin({
 
   const profile = await mkdtemp(join(tmpdir(), "magpie-marvis-login-"))
   const port = await freePort()
-  const child = spawn(
-    browser.path,
-    [
-      `--remote-debugging-port=${port}`,
-      `--user-data-dir=${profile}`,
-      // 一次性全新 profile：没有历史 Cookie / 扩展 / 同步
-      "--no-first-run",
-      "--no-default-browser-check",
-      "--disable-extensions",
-      "--disable-background-networking",
-      "--disable-sync",
-      // 去掉自动化痕迹。⚠ 不用 `--disable-blink-features=AutomationControlled` ——
-      //   它会在地址栏下面挂一条「你使用的是不受支持的命令行标记」警告条，很扎眼。
-      //   `navigator.webdriver` 改用 CDP 的 `Page.addScriptToEvaluateOnNewDocument` 抹掉。
-      "--exclude-switches=enable-automation",
-      `--user-agent=${CHROME_UA}`,
-      "--lang=zh-CN",
-      // ⚠ 必须先开 about:blank：钩子（Fetch.enable / setExtraHTTPHeaders）要在
-      //   导航**之前**装好，否则首次请求漏过去，拦截永远不触发。
-      "about:blank",
-    ],
-    { stdio: "ignore", windowsHide: false },
-  )
+  const child = spawn(browser.path, isolatedLoginArgs({ port, profile }), {
+    stdio: "ignore",
+    windowsHide: false,
+  })
+
+  // spawn 失败（路径不存在 / 不可执行 / 缺动态库）走 'error' 事件；没人接住时
+  // Node 会把它抛成未捕获异常，整个 magpie 进程一起挂掉。
+  let spawnError = null
+  child.on("error", (err) => {
+    spawnError = err
+  })
 
   const cleanup = async () => {
     try {
@@ -428,6 +461,25 @@ export async function openIsolatedLogin({
     let pageWs = ""
     while (Date.now() < deadline) {
       if (signal?.aborted) throw new Error("登录已取消")
+      if (spawnError) {
+        throw new Error(
+          `无法启动浏览器（${browser.path}）：${spawnError.message}。` +
+            "请确认这个路径可以直接执行，或换一个 Chromium 内核浏览器再试。",
+        )
+      }
+      // 浏览器启动后立刻退出（root 没加 --no-sandbox、缺依赖库、没有图形桌面）：
+      // 不等满超时，直接给出可读原因。
+      if (child.exitCode !== null || child.signalCode !== null) {
+        throw new Error(
+          `浏览器启动后立即退出（${browser.name}，` +
+            (child.exitCode !== null ? `退出码 ${child.exitCode}` : `信号 ${child.signalCode}`) +
+            "）。" +
+            (process.platform === "linux"
+              ? "Linux 请确认有图形桌面（DISPLAY / WAYLAND_DISPLAY）且浏览器能直接启动（不缺依赖库）；"
+              : "") +
+            "或换一个 Chromium 内核浏览器再试。",
+        )
+      }
       try {
         const pages = await getJson(`http://127.0.0.1:${port}/json/list`, 1000)
         pageWs = pages.find((p) => p.type === "page" && p.webSocketDebuggerUrl)?.webSocketDebuggerUrl ?? ""
