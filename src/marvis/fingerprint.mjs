@@ -163,8 +163,10 @@ async function fingerprintUskey(busInfo, account = {}) {
     await saveQimeiCache()
   }
 
-  const ticket = String(mod.mintUskey(qimei36, busInfo, { dev18: deriveDev18(openid, qimei36) }) ?? "").trim()
+  const ticket = String(mod.mintUskey({ qimei36, busInfo }) ?? "").trim()
   if (!ticket) throw new Error("mintUskey 返回空")
+  if (ticket.length !== 544) throw new Error(`uskey 长度应为 544，实际 ${ticket.length}`)
+  console.log(`[marvis] uskey: ${ticket.length} 字符`)
   lastQimei36 = qimei36
   fingerprintError = ""
   return ticket

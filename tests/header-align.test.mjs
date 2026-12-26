@@ -29,6 +29,7 @@ delete process.env.MARVIS_CLIENT_VERSION
 delete process.env.MARVIS_SCENE
 process.env.MARVIS_QIMEI36 = QIMEI
 delete process.env.MARVIS_ALLOW_RANDOM_USKEY
+process.env.MAGPIE_https_proxy = "http://127.0.0.1:7890"
 
 test.after(() => rmSync(dir, { recursive: true, force: true }))
 
@@ -52,6 +53,7 @@ test("agent_chat ext：reqScene 0、clientVersion 1.60.3800.870、带 clientPlat
   const h = await llmHeaders(ACCT, META)
   const raw = h["Ual-Access-MarvisExt"]
   const ext = JSON.parse(raw)
+  assert.equal(ext.uskey.length, 544, "默认 llmHeaders 的 uskey 是原生 544 字符")
   assert.equal(ext.reqScene, 0, "agent_chat 的 reqScene 是 0")
   assert.equal(ext.taskType, "user")
   assert.equal(ext.clientVersion, "1.60.3800.870")

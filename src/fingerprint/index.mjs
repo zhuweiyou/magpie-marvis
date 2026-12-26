@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto"
 import { readFile } from "node:fs/promises"
 
-export { mintUskey, buildTlv, buildStream, buildPayload, selftest } from "./local-uskey.mjs"
+export { mintUskey, parseUskey, deriveX, defaultEnvJson, deriveQimei36, deriveDev18, BUS_ID, APP_KEY, APP_VER } from "./local-uskey.mjs"
 export { generateQimei } from "./qimei-client.mjs"
 
 export function macForOpenid(openid) {
