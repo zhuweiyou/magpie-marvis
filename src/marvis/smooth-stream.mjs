@@ -114,6 +114,22 @@ function withoutContent(delta) {
 }
 
 /**
+ * delta 里有没有**真的带内容**的「必须排在正文之后」字段。
+ *
+ * 只认非空的 `tool_calls` 数组与非空的 `function_call` 对象：上游 / 前置代理常把
+ * 空的 `tool_calls: []`、`function_call: {}` 也序列化进每条 delta，把它们当成
+ * 顺序敏感字段，会让每一条正文 delta 都走立即放行 —— 平滑静默失效（回归测试守着）。
+ *
+ * @param {Record<string, any>} delta
+ * @returns {boolean}
+ */
+function hasOrderSensitiveDelta(delta) {
+  if (Array.isArray(delta?.tool_calls) && delta.tool_calls.length > 0) return true
+  const call = delta?.function_call
+  return Boolean(call && typeof call === "object" && !Array.isArray(call) && Object.keys(call).length > 0)
+}
+
+/**
  * 判断这个响应该不该平滑：只有 SSE（`text/event-stream`）才有意义。
  *
  * @param {Response} response
@@ -187,7 +203,9 @@ export function smoothStream(response, options = {}) {
       timer = null
     }
     try {
-      reader.cancel(reason)
+      // cancel() 返回 Promise：上游已 errored 时它会 reject，同步 try/catch 接不住 ——
+      // 不接住就是进程级 unhandledRejection（Node 默认直接 throw）。
+      void Promise.resolve(reader.cancel(reason)).catch(() => {})
     } catch {
       /* 上游已经关了 */
     }
@@ -341,11 +359,10 @@ export function smoothStream(response, options = {}) {
     const delta = choice?.delta ?? {}
     const content = typeof delta.content === "string" ? delta.content : ""
     const finish = choice?.finish_reason ?? null
-    // 只有「顺序敏感」的字段才必须先把缓冲放完：上游几乎每个 event 都带 `role`，
-    // 把它当成需要让路的字段就会变成「每个 delta 都立即放行」—— 平滑层等于没开。
-    const orderKeys = ["tool_calls", "function_call"].filter(
-      (key) => delta[key] !== undefined && delta[key] !== null,
-    )
+    // 只有「真的带内容」的字段才必须先把缓冲放完：上游几乎每个 event 都带 `role`，
+    // 前置代理还会把空数组 `tool_calls: []` / 空对象 `function_call: {}` 序列化进每条 delta。
+    // 按「非 undefined」判定的话，每个 delta 都会立即放行 —— 平滑层等于没开。
+    const orderSensitive = hasOrderSensitiveDelta(delta)
 
     if (content) {
       // 纯正文 → 收进缓冲（模板存整条事件的顶层字段，发正文时再用）
@@ -363,7 +380,7 @@ export function smoothStream(response, options = {}) {
         return
       }
       // 工具调用延迟敏感：先把正文放完，再发「去掉 content」的这条，顺序与上游一致
-      if (orderKeys.length) {
+      if (orderSensitive) {
         drainNow(controller)
         const clone = { ...json, choices: [{ ...choice, delta: withoutContent(delta) }] }
         emit(controller, `data: ${JSON.stringify(clone)}\n\n`)

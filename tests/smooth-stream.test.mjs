@@ -150,6 +150,19 @@ test("smoothStream: tool_calls 原样透传，且不与正文换位置", async (
   assert.equal(tool.function.arguments, "{}")
 })
 
+test("smoothStream: 空的 tool_calls: [] 不能让每个 delta 立即放行", async () => {
+  // 上游 / 前置代理常把空数组 `tool_calls: []`、空对象 `function_call: {}` 序列化进每条 delta。
+  // 之前按「非 undefined」判定顺序敏感字段，于是每个 delta 都 drainNow —— 平滑静默失效
+  // （60 字只剩 2 个正文 chunk，且没有任何报错）。这条是那个洞的回归。
+  const withEmptyCalls = (content) =>
+    `data: ${JSON.stringify({ id: "x", object: "chat.completion.chunk", created: 1, model: "m", choices: [{ index: 0, delta: { role: "assistant", content, tool_calls: [] }, finish_reason: null }] })}\n\n`
+  const parts = [withEmptyCalls("甲".repeat(30)), withEmptyCalls("乙".repeat(30)), finishEvent(), DONE]
+  const list = events(await smoothStream(sseResponse(parts, { gapMs: 6 }), FAST).text())
+  const contentEvents = list.filter((e) => e.kind === "content")
+  assert.ok(contentEvents.length > 5, `空 tool_calls 不该让 delta 立即放行，实际 ${contentEvents.length} 段`)
+  assert.equal(contentEvents.map((e) => e.text).join(""), "甲".repeat(30) + "乙".repeat(30))
+})
+
 test("smoothStream: 非 SSE 响应原样返回（同一个对象）", () => {
   const response = new Response("{}", { headers: { "content-type": "application/json" } })
   assert.equal(isEventStream(response), false)
@@ -216,6 +229,27 @@ test("smoothStream: 上游中途断流以 error 收尾，不伪装成正常结�
   await assert.rejects(() => response.text(), /upstream boom/)
   const elapsed = performance.now() - started
   assert.ok(elapsed < 900, `断流后拖了 ${Math.round(elapsed)}ms 才把错误交给宿主`)
+})
+
+test("smoothStream: 上游已 errored 后取消消费者不产生 unhandledRejection", async () => {
+  // reader.cancel() 返回的 Promise 在上游已 errored 时会 reject —— 同步 try/catch 接不住，
+  // 不接住就是进程级 unhandledRejection（Node 默认直接 throw，可能崩掉 magpie）。
+  // 用大 frameMs 把「pump 已记下 fatal、tick 还没把 error 交给宿主」的窗口拉宽，
+  // 在这个窗口里取消宿主流，命中 stop() 里的那一枪。
+  const rejections = []
+  const onRejection = (reason) => rejections.push(reason)
+  process.on("unhandledRejection", onRejection)
+  try {
+    const response = sseResponse([chunk("庚".repeat(120))], { gapMs: 10, failWith: new Error("upstream boom") })
+    const smoothed = smoothStream(response, { frameMs: 100, budgetMs: 800, tailMs: 400 })
+    const host = smoothed.body.getReader()
+    await new Promise((resolve) => setTimeout(resolve, 30)) // 上游 error 已到 pump，tick 还没跑
+    await host.cancel("bye").catch(() => {})
+    await new Promise((resolve) => setTimeout(resolve, 80))
+    assert.deepEqual(rejections, [], "取消已 errored 的上游不能留下 unhandledRejection")
+  } finally {
+    process.off("unhandledRejection", onRejection)
+  }
 })
 
 test("smoothStream: n>1 时别的候选不会被并到 index 0", async () => {
