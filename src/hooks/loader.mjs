@@ -411,6 +411,14 @@ export function loaderHook(input, options = {}) {
       fetch: async (target, init) => {
         // ⚠ 每次请求都现读开关：magpie 的 option() 本来就是现查的，改了立刻生效
         const firstLine = firstLineOption(input, options)
+        const officialSystemAlways = (() => {
+          try {
+            const value = input?.magpie?.option?.(PROVIDER, "official_system_always")
+            return typeof value === "boolean" ? value : false
+          } catch {
+            return false
+          }
+        })()
         const url = typeof target === "string" ? target : target instanceof URL ? target.href : target.url
 
         // 文生图：magpie 的 draw 把 /images/generations 打到插件 baseURL 上。
@@ -640,6 +648,16 @@ export function loaderHook(input, options = {}) {
                 const forced = withFirstLineInBody(json, firstLine.text)
                 if (forced !== json) {
                   json = forced
+                  changed = true
+                }
+              }
+
+              // 无条件注入：不等 403，所有带 system 的请求直接加官方前缀。
+              if (officialSystemAlways) {
+                const prefixed = prependOfficialSystem(json)
+                if (prefixed !== json) {
+                  json = prefixed
+                  requestJson = prefixed
                   changed = true
                 }
               }

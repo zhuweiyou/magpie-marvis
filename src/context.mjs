@@ -155,6 +155,17 @@ export const PLUGIN_OPTIONS = Object.freeze([
       zh: "之后每个请求的 system 首行都会被换掉，包括本来能正常通过的那些。",
     },
   }),
+  Object.freeze({
+    key: "official_system_always",
+    label: "Inject the official system template on every request",
+    labels: { zh: "无条件注入官方 system 模板（默认：仅 403 后注入）" },
+    default: false,
+    placement: "top",
+    confirm: "Every request that has a system prompt will start with the 3,350-character official Marvis template, instead of waiting for a 403.",
+    confirms: {
+      zh: "之后每个带 system 的请求都会先注入 3,350 字官方模板，不再等 403；没有 system 的请求不变。",
+    },
+  }),
 ])
 
 /** 已确认会持续失败、必须在本地拦截的模型 ID；其他旧槽位仍由上游判定。 */
