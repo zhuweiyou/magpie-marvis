@@ -15,6 +15,7 @@ import { ImageError, generateImages } from "../marvis/image.mjs"
 import { normalizeTools } from "../marvis/tool-schema.mjs"
 import { normalizeParams } from "../marvis/params.mjs"
 import { InvalidImageError, normalizeMessages } from "../marvis/images.mjs"
+import { prependOfficialSystem } from "../marvis/system-prefix.mjs"
 import {
   riskCooldownLeft,
   noteRiskCooldown,
@@ -551,6 +552,23 @@ export function loaderHook(input, options = {}) {
           }
         }
 
+        /**
+         * 403 内容过滤兜底：把官方 Marvis system 模板放到 system 最前面，重试一次。
+         *
+         * 2026-12-28 实测：部分微信账号拒绝自定义 system（4100406），但官方模板在前、
+         * 自定义内容在后时可以 200；带 magpie-purge / 不带都适用，和 uskey 504/524 无关。
+         */
+        const retryWithOfficialSystemPrefix = async (json) => {
+          const next = prependOfficialSystem(json)
+          if (next === json) return null // 没有 system / 空 system / 已经是官方开头
+          try {
+            const retry = await callUpstream(JSON.stringify(next))
+            return retry.ok ? normalizeStreaming(retry) : null
+          } catch {
+            return null
+          }
+        }
+
         // ⚠ 旧路由里模型 ID 是数组下标 `"0"…"7"`，上游只认槽位名。
         //   在这里做一次归一，旧路由不改配置也能继续用。
         let body = init?.body
@@ -702,7 +720,12 @@ export function loaderHook(input, options = {}) {
         //   而 403 + 这个组合目前只出现在内容过滤上（模型无权限是 400「无效模型id」）。
         //   宁可多给一句「进群」，也不要把人甩回宿主那句「API 密钥无效」。
         if (response.status === 403 && /非法请求|permission_error/i.test(text)) {
-          // 兜底：把 system 首行换成**用户自己写的那句**（选项「提示词首行替换」；留空 = 内置兜底句）
+          // 兜底 1：官方 Marvis system 模板放在最前面。部分微信账号只认这个开头。
+          if (requestJson) {
+            const retried = await retryWithOfficialSystemPrefix(requestJson)
+            if (retried) return retried
+          }
+          // 兜底 2：把 system 首行换成**用户自己写的那句**（选项「提示词首行替换」；留空 = 内置兜底句）
           // 重试一次。已经是那句就不白试（省一次请求，也不掩盖真问题）。
           if (firstLine.mode === "blocked" && requestJson && systemFirstLine !== firstLine.text) {
             const retried = await retryWithFallbackFirstLine(requestJson)
