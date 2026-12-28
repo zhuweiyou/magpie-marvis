@@ -131,39 +131,16 @@ export function canonicalModelId(model) {
   return SLOT_BY_DISPLAY[id] ?? id
 }
 
-export const FIRST_LINE_OPTION_KEY = "提示词首行替换"
-
 export const PLUGIN_OPTIONS = Object.freeze([
   Object.freeze({
-    key: "first_line_fallback",
-    label: "Rewrite the first line when the upstream refuses it (403)",
-    labels: {
-      zh: "被上游拒绝时改写首行（403 时兜底重发）",
-      "zh-TW": "被上游拒絕時改寫首行（403 時兜底重發）",
-    },
-    default: true,
-    placement: "top",
-  }),
-  Object.freeze({
-    key: "first_line_always",
-    label: "Rewrite the first line of every request",
-    labels: { zh: "每个请求都改写首行（文本在「选项」里）" },
-    default: false,
-    placement: "top",
-    confirm: "Every request will have its system prompt's first line replaced, including the ones that would work as they are.",
-    confirms: {
-      zh: "之后每个请求的 system 首行都会被换掉，包括本来能正常通过的那些。",
-    },
-  }),
-  Object.freeze({
     key: "official_system_always",
-    label: "Inject the official system template on every request",
-    labels: { zh: "无条件注入官方 system 模板（默认：仅 403 后注入）" },
+    label: "Always inject the official system template (off: only after a 403)",
+    labels: { zh: "总是注入官方 system（关闭：仅 403 后）" },
     default: false,
     placement: "top",
-    confirm: "Every request that has a system prompt will start with the 3,350-character official Marvis template, instead of waiting for a 403.",
+    confirm: "Every request that has a system prompt will start with the official Marvis template instead of waiting for a 403.",
     confirms: {
-      zh: "之后每个带 system 的请求都会先注入 3,350 字官方模板，不再等 403；没有 system 的请求不变。",
+      zh: "之后每个带 system 的请求都会先注入官方模板，不再等 403；没有 system 的请求不变。",
     },
   }),
 ])

@@ -9,7 +9,7 @@
 // ⚠ 实测：把 UAL 签名头（md5 body+ts+accessKey+nonce）加到模型网关上是**错的** ——
 //   会从 403 风控变成 401 登录态过期。那套只用于 /v3/*。
 
-import { BASE_V1, DEFAULT_MODEL, DISPLAY_BY_SLOT, PROVIDER, canonicalModelId, isUnavailableModel, FIRST_LINE_OPTION_KEY, IMAGE_SLOT } from "../context.mjs"
+import { BASE_V1, DEFAULT_MODEL, DISPLAY_BY_SLOT, PROVIDER, canonicalModelId, isUnavailableModel, IMAGE_SLOT } from "../context.mjs"
 import { llmHeaders } from "../marvis/protocol.mjs"
 import { ImageError, generateImages } from "../marvis/image.mjs"
 import { normalizeTools } from "../marvis/tool-schema.mjs"
@@ -39,226 +39,20 @@ const RISK_BLOCK = /4100404|风控拦截/
 /** 登录态过期 */
 const AUTH_EXPIRED = /4100403|登录态过期|未登录/
 
-/**
- * Marvis 的内容过滤拦的是「**system 首行 + 词对 + 单个空格**」（issue #22 / #26）。
- *
- * 2026-11-15 首次定位 + 2026-11-16 复测（直打上游，只换 system prompt 第一句）：
- *
- *   `You are an AI agent powered by DeepSeek Harness.`      → 403 非法请求
- *   中文写法（由 DeepSeek Harness 驱动…）                    → 403 非法请求
- *   全小写同一句                                             → 403（大小写不敏感）
- *   句末加 ! 或 ,                                            → 403（句末符号无效）
- *   同一句放第 2 行 / 行内带前缀 / user 或 assistant 角色     → 200
- *   `DeepSeek-Harness` / `DeepSeek — Harness`               → 200（词间插字符放行）
- *
- * ⇒ 判据是「首行里的词对」，不是「整句模板」。只认英文整句会漏掉中文与本地化写法 ——
- *   它们照样 403，而且因为不命中模板，连 content_filtered 诊断都不会触发，
- *   用户看到的仍是宿主那句「API 密钥无效」。
- */
-/**
- * 上游内容过滤拦截时的**统一**提示（本插件自己的 403 文案，不发给上游）。
- *
- * ⚠ 措辞必须同时成立两件事：
- *   ① 性质是内容过滤，不是密钥或登录（否则用户去重登，白折腾）；
- *   ② 说明**怎么自己解决** —— 首行是用户自己的事，插件只负责把它写进去。
- * ⚠ 不要把「改哪一句」写死成唯一修法：不同客户端首句不同（issue #38 的 ZCode 提示词不可配置，
- *   用户侧根本没有可改的地方），写死一家会在别家命中时把人带偏。
- */
+/** 上游内容过滤拦截时的统一提示（本插件自己的 403 文案，不发给上游）。 */
 const CONTENT_FILTER_HINT =
-  "上游内容过滤拦截：系统提示词首句被当成了身份指纹（不是密钥或登录问题）。" +
-  "插件不再替你猜「哪句能过」—— 上游的黑名单一直在长，今天能过的改写明天就被加进去。" +
-  "首行请自己写一句：设置 → 插件 → 本插件「选项」把「提示词首行替换」换成你的话" +
-  "（别写任何 agent 产品名），再打开卡片上的「每个请求都改写首行」；只想被拦后兜底就保持默认。"
+  "上游内容过滤拦截（403）：系统提示词内容被上游拦下（不是密钥或登录问题）。" +
+  "插件已尝试在 system 前注入官方 Marvis 模板重试；仍失败时请检查请求里的 system / 上下文内容。"
 
-// ── 首行兜底（插件选项 firstLine）────────────────────────────────────
-//
-// 为什么要有它：上游拦的是「system 首行里的身份词对」，而**哪句能过一直在变** ——
-// 我们把一句句首行加进白名单，换来的是它们很快也被拦。所以不再替用户猜：
-// 首行由用户自己写（选项「提示词首行替换」），插件只负责把它写进去。
-// 兜底句用官方客户端同句（不含任何 agent 产品名），
-// 它能过；代价是模型不知道自己是哪个客户端，所以**默认只在被拦之后才用**（mode=blocked）。
-//
-// 两个开关由 **magpie 渲染在供应商卡片里**（`auth.options`，见 context.mjs 的 PLUGIN_OPTIONS），
-// 用户在编辑器里点 Off/On 即生效，插件用 `input.magpie.option("marvis", key)` 读，
-// **不用重启**（magpie 每次调用都现读）：
-//
-//   first_line_fallback（默认开）被拦时换兜底句重试一次 → blocked
-//   first_line_always  （默认关）每个请求都换首行        → always
-//   两个都关                                            → off（一个字节都不改）
-//
-// 首行文本来自插件选项的 JSON，**就一个键**（`magpie.options` = `{"text": "…"}`）：
-// 设置 → 插件 → 本插件那一行的「选项」框里直接改那句话。只留一个键是有意的 ——
-// 那个框是 magpie 的通用 JSON 编辑器（值必须是对象，写字符串会被拒），键越少越好改。
-// 老版本存下的 `{ "firstLine": { "text": "…", "mode": "…" } }` 仍然读。
-// 留空 = 内置兜底句。整行替换：只换 system 消息的第一行，第二行起原样。
-
-/** 内置兜底首行：不含任何 agent 产品名（实测 200） */
-const FALLBACK_FIRST_LINE = "你是功能强大的 AI 助手，名字叫 Marvis（马维斯）。你的核心职责是充当用户与当前运行环境之间的智能交互中枢。你具备强大的上下文理解能力，不仅拥有广博的通用知识、擅长逻辑分析和代码辅助，更能根据当前配置调度可用的 Sub-Agents、Skills、Tools，高效执行文件管理、系统配置、文档问答、信息检索等任务。"
-
-
-/**
- * 读一次「首行改写」配置。
- *
- * 开关从 magpie 现读（`input.magpie.option(provider, key)`，用户点一下就到，不用重启）；
- * 文本从插件选项的 JSON 读（`magpie.options.firstLine.text`）。任何形状不对的值都退回默认
- * （fallback 开 + 内置兜底句），绝不因为配置写错而让请求失败。
- *
- * @param {unknown} input   magpie 给插件的 input（`input.magpie.option` 在里面）
- * @param {unknown} options 插件选项（设置页那个 JSON）
- * @returns {{ mode: "off" | "blocked" | "always", text: string }}
- */
-function firstLineOption(input, options) {
-  let opts = options
-  if (typeof opts === "string") {
-    try {
-      opts = JSON.parse(opts)
-    } catch {
-      opts = {}
-    }
+/** magpie 原生布尔插件选项：读不到或抛错就用 fallback */
+function optionBoolean(input, key, fallback = false) {
+  try {
+    const value = input?.magpie?.option?.(PROVIDER, key)
+    return typeof value === "boolean" ? value : fallback
+  } catch {
+    return fallback
   }
-  // 新形状：{"提示词首行替换": "…"}（键名就是给人看的字段名）；
-  // 0.2.50 用的是 {"text": "…"}，0.2.49 及以前是 {"firstLine": {"text": "…"}} —— 都还读
-  const raw =
-    typeof opts?.[FIRST_LINE_OPTION_KEY] === "string"
-      ? { text: opts[FIRST_LINE_OPTION_KEY] }
-      : typeof opts?.text === "string"
-        ? opts
-        : opts?.firstLine
-  const text =
-    typeof raw?.text === "string" && raw.text.trim()
-      ? raw.text.trim().replace(/\s*\n\s*/g, " ")
-      : FALLBACK_FIRST_LINE
-  // 开关：用户的值 → 插件默认。读不到（老 magpie / 抛错）就当默认
-  const switched = (key, fallback) => {
-    try {
-      const v = input?.magpie?.option?.(PROVIDER, key)
-      return typeof v === "boolean" ? v : fallback
-    } catch {
-      return fallback
-    }
-  }
-  const always = switched("first_line_always", false)
-  const blocked = switched("first_line_fallback", true)
-  const mode = always ? "always" : blocked ? "blocked" : "off"
-  return { mode, text }
 }
-
-/**
- * 把 system 消息的**第一行**整行换掉（第二行起原样）。
- *
- * 只动第一条 system 消息 —— 再往后的 system 不是身份句的常见位置，改了反而多余。
- * 没有 system 消息时原样返回（调用方据此判断有没有改动）。
- *
- * @param {unknown} messages
- * @param {string} text
- * @returns {unknown}
- */
-function withFirstLine(messages, text) {
-  if (!Array.isArray(messages)) return messages
-  let touched = false
-  const out = messages.map((message) => {
-    if (touched) return message
-    if (!message || typeof message !== "object") return message
-    if (message.role !== "system" || typeof message.content !== "string") return message
-    touched = true
-    const line = firstLineOf(message.content)
-    return { ...message, content: text + message.content.slice(line.length) }
-  })
-  return touched ? out : messages
-}
-
-/**
- * 把 system 提示词的**第一行**换成 `text` —— 三种协议一次覆盖。
- *
- *   chat（/v1/chat/completions）        `messages[]` 里第一条 `role: "system"`
- *   responses（/v1/responses）          顶层 `instructions`（字符串）
- *   anthropic（/v1/messages）           顶层 `system`：字符串，或 `[{type:"text", text}]` 数据块
- *
- * 为什么三处都要看：magpie 会把客户的协议折成 provider 的 chat 上游，但**折法不止一种**
- * （issue #62：Claude Desktop 走 /v1/messages 时 always 选项等于空操作）。
- * 抓到哪处换哪处，其余字段一个字节不动；都没命中就把原对象原样返回（调用方靠引用判「有没有改」）。
- *
- * 来历：#62 由 @zhey80 定位（同一模型只改首行长度，比对 usage.jsonl 的 up_bytes 差值 = 多加的字符数，
- * 证明首行没被替换）。
- *
- * @param {object} json  请求体
- * @param {string} text  要写进去的第一行（整行替换，行内其余内容与后续行不动）
- * @returns {object} 改过的**新对象**，或原对象（没得改）
- */
-function withFirstLineInBody(json, text) {
-  if (!json || typeof json !== "object") return json
-  let out = json
-  let changed = false
-
-  const messages = withFirstLine(out.messages, text)
-  if (messages !== out.messages) {
-    out = { ...out, messages }
-    changed = true
-  }
-
-  if (typeof out.instructions === "string" && out.instructions.trim()) {
-    const line = firstLineOf(out.instructions)
-    const next = text + out.instructions.slice(line.length)
-    if (next !== out.instructions) {
-      out = { ...out, instructions: next }
-      changed = true
-    }
-  }
-
-  if (typeof out.system === "string" && out.system.trim()) {
-    const line = firstLineOf(out.system)
-    const next = text + out.system.slice(line.length)
-    if (next !== out.system) {
-      out = { ...out, system: next }
-      changed = true
-    }
-  } else if (Array.isArray(out.system)) {
-    let done = false
-    const blocks = out.system.map((block) => {
-      if (done || !block || typeof block !== "object") return block
-      if (block.type !== "text" || typeof block.text !== "string") return block
-      done = true
-      const line = firstLineOf(block.text)
-      return { ...block, text: text + block.text.slice(line.length) }
-    })
-    if (done) {
-      out = { ...out, system: blocks }
-      changed = true
-    }
-  }
-
-  return changed ? out : json
-}
-
-/**
- * 请求体里**当前**那行 system 首行（三处协议都看）。
- *
- * 403 兜底重试要先问一句「是不是已经是用户那句了」—— 已经是就别再白打一次。
- *
- * @param {object} json
- * @returns {string}
- */
-function firstLineInBody(json) {
-  if (!json || typeof json !== "object") return ""
-  const messages = Array.isArray(json.messages) ? json.messages : []
-  for (const message of messages) {
-    if (!message || message.role !== "system") continue
-    const text = typeof message.content === "string" ? message.content : ""
-    if (text.trim()) return firstLineOf(text).trim()
-  }
-  if (typeof json.instructions === "string" && json.instructions.trim()) {
-    return firstLineOf(json.instructions).trim()
-  }
-  if (typeof json.system === "string" && json.system.trim()) return firstLineOf(json.system).trim()
-  if (Array.isArray(json.system)) {
-    for (const block of json.system) {
-      if (!block || typeof block !== "object" || block.type !== "text") continue
-      if (typeof block.text === "string" && block.text.trim()) return firstLineOf(block.text).trim()
-    }
-  }
-  return ""
-}
-
 
 /**
  * 构造一个错误 Response。
@@ -321,40 +115,6 @@ async function handleImageRequest(creds, init, url) {
   }
 }
 
-/**
- * 把会被上游内容过滤拦下的身份句改写成能放行的形态。
- *
- * ⚠ 只改 system 消息**第一行**里的身份短语 —— 那是上游唯一会拦的位置；
- *   user / assistant 里的同一句上游本来就放行，改了反而是多余改动。
- * ⚠ 门禁不变：只把词间那一个空格换成连字符，其余字符一个都不碰；
- *   已经写成连字符 / 破折号的形态没有空格可换，仍然原样发出（0.2.30 的用例继续守着）。
- * ⚠ 返回**新数组**才表示改过 —— 调用方据此决定要不要重新序列化 body（并去掉 content-length）。
- *
- * @param {unknown} messages
- * @returns {unknown}
- */
-function firstLineOf(text) {
-  const cut = text.indexOf("\n")
-  return cut < 0 ? text : text.slice(0, cut)
-}
-
-/**
- * 这次请求里的 system 首行 —— 403 兜底重试拿它跟用户自己那句比：一样就不再白试一次。
- *
- * @param {unknown} bodyString
- * @returns {string}
- */
-function systemFirstLineOf(bodyString) {
-  if (typeof bodyString !== "string") return ""
-  let json = null
-  try {
-    json = JSON.parse(bodyString)
-  } catch {
-    return ""
-  }
-  return firstLineInBody(json)
-}
-
 // ⚠ 不要用 TABLE（`DISPLAY_BY_SLOT`）当准入集合。
 //   TABLE 是**对外展示目录**，不是「上游可用集合」：`app-auto` / `file-auto` /
 //   `computer-auto` / `browser-auto` 这类旧真实槽位不在 TABLE 里，上游却仍然 200。
@@ -410,15 +170,7 @@ export function loaderHook(input, options = {}) {
       apiKey: "placeholder",
       fetch: async (target, init) => {
         // ⚠ 每次请求都现读开关：magpie 的 option() 本来就是现查的，改了立刻生效
-        const firstLine = firstLineOption(input, options)
-        const officialSystemAlways = (() => {
-          try {
-            const value = input?.magpie?.option?.(PROVIDER, "official_system_always")
-            return typeof value === "boolean" ? value : false
-          } catch {
-            return false
-          }
-        })()
+        const officialSystemAlways = optionBoolean(input, "official_system_always", false)
         const url = typeof target === "string" ? target : target instanceof URL ? target.href : target.url
 
         // 文生图：magpie 的 draw 把 /images/generations 打到插件 baseURL 上。
@@ -427,7 +179,7 @@ export function loaderHook(input, options = {}) {
 
         // 非补全请求（/models 之类）原样放行 —— 上游没有这个端点，交给上层兜底。
         // 三种补全协议都要进来：/chat/completions、/messages（Anthropic）、/responses，
-        // 否则那两种协议下「每个请求都改写首行」等于空操作（issue #62）。
+        // 否则那两种协议下的 system 处理会漏。
         if (!isImageRequest && !/\/(?:chat\/completions|messages|responses)\b(?!\/)/.test(url)) {
           return fetch(target, init)
         }
@@ -546,21 +298,6 @@ export function loaderHook(input, options = {}) {
         }
 
         /**
-         * 403 兜底：把首行换成兜底句，**重试一次**。
-         * 成功返回规范化后的响应；失败返回 null（落回统一诊断，不把第二次的错误文本当结果）。
-         */
-        const retryWithFallbackFirstLine = async (json) => {
-          const next = withFirstLineInBody(json, firstLine.text)
-          if (next === json) return null // 三处都找不到 system 文本，无从下手
-          try {
-            const retry = await callUpstream(JSON.stringify(next))
-            return retry.ok ? normalizeStreaming(retry) : null
-          } catch {
-            return null
-          }
-        }
-
-        /**
          * 403 内容过滤兜底：把官方 Marvis system 模板放到 system 最前面，重试一次。
          *
          * 2026-12-28 实测：部分微信账号拒绝自定义 system（4100406），但官方模板在前、
@@ -580,17 +317,11 @@ export function loaderHook(input, options = {}) {
         // ⚠ 旧路由里模型 ID 是数组下标 `"0"…"7"`，上游只认槽位名。
         //   在这里做一次归一，旧路由不改配置也能继续用。
         let body = init?.body
-        /** 改写前的原始请求体 —— 403 诊断要靠它判断上游拦的是哪句身份声明（body 可能已被改写） */
-        const originalBody = typeof body === "string" ? body : ""
         /** @type {string | null} 命中「明确不可用」名单的模型 ID */
         let unavailableModel = null
-        /** 请求体里的 system 首行 —— 403 兜底重试拿它比「是不是已经是用户那句」 */
-        let systemFirstLine = ""
         /** 解析后的请求体 —— 403 兜底重试要用它重建 body */
         let requestJson = null
         if (typeof body === "string") {
-          // 只做标记，不改 body —— 命中与否只影响错误文案
-          systemFirstLine = systemFirstLineOf(originalBody)
           let json = null
           try {
             json = JSON.parse(body)
@@ -643,14 +374,6 @@ export function loaderHook(input, options = {}) {
                 throw err
               }
 
-              // mode=always：用户明确要求「每个请求都换成我填的那句」
-              if (firstLine.mode === "always") {
-                const forced = withFirstLineInBody(json, firstLine.text)
-                if (forced !== json) {
-                  json = forced
-                  changed = true
-                }
-              }
 
               // 无条件注入：不等 403，所有带 system 的请求直接加官方前缀。
               if (officialSystemAlways) {
@@ -738,15 +461,9 @@ export function loaderHook(input, options = {}) {
         //   而 403 + 这个组合目前只出现在内容过滤上（模型无权限是 400「无效模型id」）。
         //   宁可多给一句「进群」，也不要把人甩回宿主那句「API 密钥无效」。
         if (response.status === 403 && /非法请求|permission_error/i.test(text)) {
-          // 兜底 1：官方 Marvis system 模板放在最前面。部分微信账号只认这个开头。
+          // 官方 Marvis system 模板放在最前面。部分账号只认这个开头。
           if (requestJson) {
             const retried = await retryWithOfficialSystemPrefix(requestJson)
-            if (retried) return retried
-          }
-          // 兜底 2：把 system 首行换成**用户自己写的那句**（选项「提示词首行替换」；留空 = 内置兜底句）
-          // 重试一次。已经是那句就不白试（省一次请求，也不掩盖真问题）。
-          if (firstLine.mode === "blocked" && requestJson && systemFirstLine !== firstLine.text) {
-            const retried = await retryWithFallbackFirstLine(requestJson)
             if (retried) return retried
           }
           return errorResponse(403, "content_filtered", CONTENT_FILTER_HINT)
