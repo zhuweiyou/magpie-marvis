@@ -12,8 +12,13 @@ import { existsSync } from "node:fs"
 
 import { isolatedLoginArgs, linuxRunFlags, openIsolatedLogin } from "../src/marvis/browser.mjs"
 
-// Linux 在 /bin/false，macOS 在 /usr/bin/false —— 找一个必然存在、启动即退出的可执行文件。
-const FALSE_BIN = ["/bin/false", "/usr/bin/false"].find((p) => existsSync(p))
+// Linux 在 /bin/false，macOS 在 /usr/bin/false，Windows 用 hostname.exe
+// （收到浏览器参数会立刻报错退出）—— 找一个必然存在、启动即退出的可执行文件。
+const FALSE_BIN = (
+  process.platform === "win32"
+    ? [`${process.env.SystemRoot || "C:\\Windows"}\\System32\\hostname.exe`]
+    : ["/bin/false", "/usr/bin/false"]
+).find((p) => existsSync(p))
 
 test("linuxRunFlags：Linux 非 root 只加 --disable-dev-shm-usage", () => {
   assert.deepEqual(linuxRunFlags({ platform: "linux", uid: 1000 }), ["--disable-dev-shm-usage"])
