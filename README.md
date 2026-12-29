@@ -33,10 +33,7 @@ magpie provider on marvis
 ## 提供的模型
 
 > [!IMPORTANT]
-> **模型实际对应关系与上下文上限**
->
-> - `deepseek-v4-flash-official` 实际是 `deepseek-v4.1-flash-1214`
-> - `deepseek-v4.1-flash-official` 实际是 `deepseek-v4.1-flash-1017`
+> **上下文上限**
 >
 > 若用最新版插件时遇到 429（限流 / 风控），请把你的 Agent 上下文上限调到 **500K**（实测稳定）；上下文到 900K+ 时会触发 429。
 >
@@ -45,22 +42,17 @@ magpie provider on marvis
 模型列表（模型列表里以 `marvis/` 开头，模型名就是上游 `api.id`）：
 
 - `deepseek-v4.1-flash-external`
-- `deepseek-v4-pro-external`
 - `deepseek-v4.1-flash-official`
 - `deepseek-v4-flash-official`
-- `deepseek-v4-pro-official`
 - `deepseek-v4-flash-volcengine`
-- `hy3-preview-agent-real`
 - `hy4`
 - `hy4-flash`
 - `hunyuan-turbos-vision`
 - `venus-vision-llm`
 - `main-auto`
-- `file-auto`
-- `computer-auto`
-- `browser-auto`
-- `app-auto`
 - `marvis-image`（文生图，在 magpie 的「生图模型」里用，不走对话）
+
+2026-12-29 起不再列出以下旧槽位（实测它们只是转发到别的槽位，和上方条目重复）：`file-auto`、`computer-auto`、`browser-auto`、`app-auto`、`deepseek-v4-pro-external`、`deepseek-v4-pro-official`、`hy3-preview-agent-real`。已经配置过的路由不受影响，仍可继续使用。
 
 ## 文生图
 
