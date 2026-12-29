@@ -16,11 +16,7 @@ import { normalizeTools } from "../marvis/tool-schema.mjs"
 import { normalizeParams } from "../marvis/params.mjs"
 import { InvalidImageError, normalizeMessages } from "../marvis/images.mjs"
 import { prependOfficialSystem } from "../marvis/system-prefix.mjs"
-import {
-  riskCooldownLeft,
-  noteRiskCooldown,
-  clearRiskCooldown,
-} from "../marvis/fingerprint.mjs"
+import { requestGate } from "../marvis/request-gate.mjs"
 
 /**
  * 上游说「模型不行」的信号 —— 只收**模型级**的，映射成 404（搁置这个模型，不打死账号）。
@@ -198,26 +194,26 @@ export function loaderHook(input, options = {}) {
           })
         }
 
-        // 设备级本地冷却：4100404 之后的一段时间里不再向 Marvis 上游发请求（越打越狠），
-        // 直接 429 + Retry-After 让宿主换号/等。
-        const coolLeft = await riskCooldownLeft(creds.openid)
-        if (coolLeft > 0) {
-          const secs = Math.max(1, Math.ceil(coolLeft / 1000))
+        const gateKey = creds.guid || creds.openid
+        let gateAcquired = false
+        try {
+          await requestGate.acquire(gateKey)
+          gateAcquired = true
+        } catch {
           return errorResponse(
             429,
-            "risk_blocked",
-            `上游风控拦截（4100404）后的本地冷却中，还有约 ${Math.ceil(coolLeft / 60000)} 分钟`
-              + "（冷却期内不再向 Marvis 上游发请求）。已交给宿主换下一个账号或稍后再试。",
-            { "retry-after": String(secs) },
+            "request_busy",
+            "同一设备的请求闸门等待超时，请稍后再试或切换账号。",
+            { "retry-after": "3" },
           )
         }
+        try {
+          if (isImageRequest) {
+            return handleImageRequest(creds, init, url)
+          }
 
-        if (isImageRequest) {
-          return handleImageRequest(creds, init, url)
-        }
-
-        /**
-         * 发一次上游请求。**每次都重新签 uskey** —— 它是一次性的：
+          /**
+           * 发一次上游请求。**每次都重新签 uskey** —— 它是一次性的：
          * 403 兜底重试若复用上一次的 uskey，会直接撞风控（`risk_blocked`），
          * 看起来像另一个故障，排查时会被带偏。
          */
@@ -405,11 +401,6 @@ export function loaderHook(input, options = {}) {
         }
 
         if (response.ok) {
-          try {
-            await clearRiskCooldown(creds.openid)
-          } catch {
-            /* 清计时失败不影响请求 */
-          }
           return normalizeStreaming(response)
         }
 
@@ -427,29 +418,12 @@ export function loaderHook(input, options = {}) {
           })
         }
         if (RISK_BLOCK.test(text)) {
-          // 上游明确风控：记录设备级冷却（本地挡一段时间，不再向任何上游发请求），
-          // 返回 429 + Retry-After 交给宿主换号或等待。
-          let cooldownNote = ""
-          /** @type {Record<string, string>} */
-          let riskHeaders = {}
-          try {
-            const cd = await noteRiskCooldown(creds.openid)
-            if (cd.ms > 0) {
-              cooldownNote = `本地冷却 ${Math.round(cd.ms / 60000)} 分钟（期间不再向上游发请求）。`
-              riskHeaders = { "retry-after": String(Math.max(1, Math.ceil(cd.ms / 1000))) }
-            }
-          } catch {
-            /* 冷却失败不影响这次的 429 */
-          }
           return errorResponse(
             429,
             "risk_blocked",
             "上游风控拦截（4100404）：这是 Marvis 按设备指纹 / 出口 / 账号累计判定的风控，"
-              + "不是登录失效，也不是密钥错。"
-              + "换账号或立刻重试不会解决；插件会在冷却期内本地拦截，不再向 Marvis 上游发请求。"
-              + cooldownNote
+              + "不是登录失效，也不是密钥错。换账号或稍后重试不会立即解决；请先在官方客户端确认恢复。"
               + `原始返回：${text.slice(0, 300)}`,
-            riskHeaders,
           )
         }
         if (MODEL_ISSUE.test(text) || response.status === 404) {
@@ -473,6 +447,9 @@ export function loaderHook(input, options = {}) {
           status: response.status,
           headers: response.headers,
         })
+      } finally {
+        if (gateAcquired) requestGate.release(gateKey)
+      }
       },
     }
   }

@@ -76,7 +76,7 @@ export function classifyImageFailure(status, text) {
     return new ImageError(401, "sign_in_expired", "Marvis 登录态已过期，请重新登录。", "expired")
   }
   if (status === 403 && /4100404|风控/.test(body)) {
-    return new ImageError(403, "risk_blocked", "上游风控拦截（4100404）：这是 Marvis 按设备指纹 / 出口 / 账号累计判定的风控，已按 fail-fast 处理，不自动重试。请先停用并等待冷却。")
+    return new ImageError(403, "risk_blocked", "上游风控拦截（4100404）：这是 Marvis 按设备指纹 / 出口 / 账号累计判定的风控，已按 fail-fast 处理，不自动重试。请稍后再试或换账号。")
   }
   if (status === 403 && /非法请求|permission_error|4100406/i.test(body)) {
     return new ImageError(403, "content_filtered", `上游判定内容违规（4100406）：${body.slice(0, 200)}`)

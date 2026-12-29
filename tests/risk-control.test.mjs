@@ -1,56 +1,52 @@
-// 设备级 4100404 本地冷却（纯判定逻辑，不联网）
+// 设备级请求闸门（纯逻辑，不联网）
 
 import test from "node:test"
 import assert from "node:assert/strict"
-import { mkdtempSync, rmSync } from "node:fs"
-import { tmpdir } from "node:os"
-import { join } from "node:path"
 
-import {
-  cooldownMsForStep,
-  riskCooldownLeft,
-  noteRiskCooldown,
-  clearRiskCooldown,
-} from "../src/marvis/fingerprint.mjs"
+import { createRequestGate, gateConfig } from "../src/marvis/request-gate.mjs"
 
-const dir = mkdtempSync(join(tmpdir(), "magpie-marvis-risk-test-"))
-process.env.MAGPIE_CONFIG = dir
-process.env.MARVIS_COOLDOWN_TEST = "1"
-delete process.env.MARVIS_COOLDOWN_DISABLE
-delete process.env.MARVIS_COOLDOWN_FIRST_MIN
-delete process.env.MARVIS_COOLDOWN_MAX_MIN
-
-test.after(() => rmSync(dir, { recursive: true, force: true }))
-
-const MIN = 60_000
-
-test("cooldownMsForStep：10 / 20 / 40 / 80 / 120 封顶", () => {
-  assert.equal(cooldownMsForStep(0), 10 * MIN)
-  assert.equal(cooldownMsForStep(1), 20 * MIN)
-  assert.equal(cooldownMsForStep(2), 40 * MIN)
-  assert.equal(cooldownMsForStep(3), 80 * MIN)
-  assert.equal(cooldownMsForStep(4), 120 * MIN)
-  assert.equal(cooldownMsForStep(9), 120 * MIN)
+test("gateConfig：默认 2 并发 / 5 秒 2 次，环境变量可覆盖", () => {
+  const cfg = gateConfig()
+  assert.equal(cfg.maxConcurrent, 2)
+  assert.equal(cfg.windowMs, 5_000)
+  assert.equal(cfg.maxStarts, 2)
+  assert.equal(cfg.waitMs, 10_000)
 })
 
-test("冷却：首次 10 分钟；冷却内不升级；结束后再犯翻倍；成功后清零", async () => {
-  const openid = "user-a"
-  const t0 = 1_000_000_000
-  let r = await noteRiskCooldown(openid, t0)
-  assert.equal(r.ms, 10 * MIN)
-  assert.equal(await riskCooldownLeft(openid, t0 + 1000), 10 * MIN - 1000)
-
-  // 冷却内重复记 → 不升级，只返回剩余
-  r = await noteRiskCooldown(openid, t0 + 1000)
-  assert.equal(r.ms, 10 * MIN - 1000)
-
-  // 冷却结束后再犯 → 翻倍 20 分钟
-  r = await noteRiskCooldown(openid, t0 + 10 * MIN + 1)
-  assert.equal(r.ms, 20 * MIN)
-
-  await clearRiskCooldown(openid)
-  assert.equal(await riskCooldownLeft(openid, t0 + 10 * MIN + 2), 0)
-  // 清零后从第一档重新开始
-  assert.equal((await noteRiskCooldown(openid, t0 + 10 * MIN + 3)).ms, 10 * MIN)
+test("闸门：同一设备最多 2 并发 + 5 秒 2 个发起点，后续 FIFO 排队", async () => {
+  const gate = createRequestGate({ maxConcurrent: 2, windowMs: 300, maxStarts: 2, waitMs: 2_000 })
+  const order = []
+  const run = async (n) => {
+    await gate.acquire("dev-a")
+    order.push(`start:${n}`)
+    await new Promise((r) => setTimeout(r, 20))
+    order.push(`end:${n}`)
+    gate.release("dev-a")
+  }
+  await Promise.all([run(1), run(2), run(3)])
+  assert.equal(order.filter((x) => x.startsWith("start:")).length, 3)
+  assert.deepEqual(order.slice(4), ["start:3", "end:3"], "第 3 个请求须等窗口过去后才发车")
 })
 
+test("闸门：不同设备互不阻塞", async () => {
+  const gate = createRequestGate({ maxConcurrent: 2, windowMs: 5_000, maxStarts: 2, waitMs: 2_000 })
+  const order = []
+  const run = async (key, n) => {
+    await gate.acquire(key)
+    order.push(`start:${n}`)
+    await new Promise((r) => setTimeout(r, 30))
+    order.push(`end:${n}`)
+    gate.release(key)
+  }
+  await Promise.all([run("dev-a", 1), run("dev-a", 2), run("dev-b", 3), run("dev-b", 4)])
+  assert.ok(order.indexOf("start:3") < order.indexOf("end:1"), "另一台设备应立刻发车")
+})
+
+test("闸门：等待超时返回错误且不泄漏许可", async () => {
+  const gate = createRequestGate({ maxConcurrent: 1, windowMs: 5_000, maxStarts: 2, waitMs: 80 })
+  await gate.acquire("dev-a")
+  await assert.rejects(() => gate.acquire("dev-a"), /等待超时/)
+  gate.release("dev-a")
+  await gate.acquire("dev-a")
+  gate.release("dev-a")
+})
