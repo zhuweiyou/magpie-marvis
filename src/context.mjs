@@ -134,8 +134,8 @@ export function canonicalModelId(model) {
 export const PLUGIN_OPTIONS = Object.freeze([
   Object.freeze({
     key: "official_system_always",
-    label: "Always inject the official system template (off: only after a 403)",
-    labels: { zh: "总是注入官方 system（关闭：仅 403 后）" },
+    label: "Always inject the official system template (off: turn on when unavailable)",
+    labels: { zh: "始终注入官方 system（不可用时尝试开启）" },
     default: false,
     placement: "top",
     confirm: "Every request that has a system prompt will start with the official Marvis template instead of waiting for a 403.",
