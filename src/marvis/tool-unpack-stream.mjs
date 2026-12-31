@@ -97,6 +97,9 @@ export function unpackToolCallStream(res, options = {}) {
   headers.delete("content-encoding")
 
   const reader = res.body.getReader()
+  // 错误本身由 readLoop / drainLoop 处理并传播；这里只兜住 reader.closed 迟到的
+  // rejection（客户端取消或断流后 read() 悬着再 reject），避免 unhandled rejection。
+  reader.closed.catch(() => {})
   const decoder = new TextDecoder()
   const encoder = new TextEncoder()
 
