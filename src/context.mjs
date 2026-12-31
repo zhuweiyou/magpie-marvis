@@ -143,6 +143,17 @@ export const PLUGIN_OPTIONS = Object.freeze([
       zh: "之后每个带 system 的请求都会先注入官方模板，不再等 403；没有 system 的请求不变。",
     },
   }),
+  Object.freeze({
+    key: "system_to_user_always",
+    label: "Always fold system into a user message (default on)",
+    labels: { zh: "始终把 system 折成 user（默认开启）" },
+    default: true,
+    placement: "top",
+    confirm: "Every request that has a system prompt will send it as a leading user message instead of a system message.",
+    confirms: {
+      zh: "之后每个带 system 的请求都会把 system 折成最前面一条 user 消息再发送；没有 system 的请求不变。",
+    },
+  }),
 ])
 
 /** 已确认会持续失败、必须在本地拦截的模型 ID；其他旧槽位仍由上游判定。 */

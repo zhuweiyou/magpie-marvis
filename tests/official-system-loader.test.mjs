@@ -6,6 +6,7 @@ import { join } from "node:path"
 
 import { loaderHook } from "../src/hooks/loader.mjs"
 import { OFFICIAL_SYSTEM_MARKER } from "../src/marvis/official-system.mjs"
+import { FOLD_PREFIX } from "../src/marvis/system-to-user.mjs"
 
 const MODEL = "deepseek-v4.1-flash-official"
 const AUTH = {
@@ -13,11 +14,12 @@ const AUTH = {
   metadata: { openid: "test-openid", guid: "0123456789abcdef0123456789abcdef", loginType: "1" },
 }
 
-function makeInput(always) {
+function makeInput(options) {
+  const opts = typeof options === "boolean" ? { official_system_always: options } : (options || {})
   return {
     magpie: {
       option: (provider, key) => {
-        if (provider === "marvis" && key === "official_system_always") return always
+        if (provider === "marvis") return opts[key]
         return undefined
       },
     },
@@ -71,48 +73,99 @@ function sentSystem(call) {
   return JSON.parse(call.body).messages[0].content
 }
 
-test("默认关闭：200 不注入官方前缀", async () => {
-  await withHarness(false, () => new Response("{}", { status: 200, headers: { "content-type": "application/json" } }), async ({ response, calls }) => {
+test("默认（不传选项）：发送前把 system 折成 user", async () => {
+  await withHarness({}, () => new Response("{}", { status: 200, headers: { "content-type": "application/json" } }), async ({ response, calls }) => {
     assert.equal(response.status, 200)
     assert.equal(calls.length, 1)
-    assert.equal(sentSystem(calls[0]), "自定义 persona")
+    const parsed = JSON.parse(calls[0].body)
+    assert.deepEqual(parsed.messages, [
+      { role: "user", content: `${FOLD_PREFIX}自定义 persona` },
+      { role: "user", content: "hi" },
+    ])
   })
 })
 
-test("开启：第一个请求就带官方前缀", async () => {
-  await withHarness(true, () => new Response("{}", { status: 200, headers: { "content-type": "application/json" } }), async ({ response, calls }) => {
-    assert.equal(response.status, 200)
-    assert.equal(calls.length, 1)
-    const system = sentSystem(calls[0])
-    assert.ok(system.startsWith(OFFICIAL_SYSTEM_MARKER))
-    assert.ok(system.endsWith("自定义 persona"))
-  })
-})
-
-test("默认关闭：403 后自动用官方前缀重试", async () => {
+test("开启官方 system 注入：官方前缀优先，即使折叠默认开着也不折 user", async () => {
   await withHarness(
-    false,
+    { official_system_always: true },
+    () => new Response("{}", { status: 200, headers: { "content-type": "application/json" } }),
+    async ({ response, calls }) => {
+      assert.equal(response.status, 200)
+      assert.equal(calls.length, 1)
+      const parsed = JSON.parse(calls[0].body)
+      assert.equal(parsed.messages[0].role, "system")
+      const system = parsed.messages[0].content
+      assert.ok(system.startsWith(OFFICIAL_SYSTEM_MARKER))
+      assert.ok(system.endsWith("自定义 persona"))
+    },
+  )
+})
+
+test("默认折叠：403 后用官方前缀重试", async () => {
+  await withHarness(
+    {},
     (n) => n === 1
       ? new Response(JSON.stringify({ code: 4100406, msg: "非法请求" }), { status: 403, headers: { "content-type": "application/json" } })
       : new Response("{}", { status: 200, headers: { "content-type": "application/json" } }),
     async ({ response, calls }) => {
       assert.equal(response.status, 200)
       assert.equal(calls.length, 2)
-      assert.equal(sentSystem(calls[0]), "自定义 persona")
-      const retriedSystem = sentSystem(calls[1])
-      assert.ok(retriedSystem.startsWith(OFFICIAL_SYSTEM_MARKER))
-      assert.ok(retriedSystem.endsWith("自定义 persona"))
+      const first = JSON.parse(calls[0].body)
+      assert.equal(first.messages[0].role, "user")
+      assert.equal(first.messages[0].content, `${FOLD_PREFIX}自定义 persona`)
+      const retried = JSON.parse(calls[1].body)
+      assert.equal(retried.messages[0].role, "system")
+      assert.ok(retried.messages[0].content.startsWith(OFFICIAL_SYSTEM_MARKER))
     },
   )
 })
 
-test("开启但没有 system：保持原样，不凭空加 system", async () => {
+test("没有 system：保持原样，不凭空加 system", async () => {
   const noSystem = () => ({ model: MODEL, messages: [{ role: "user", content: "hi" }] })
-  await withHarness(true, () => new Response("{}", { status: 200, headers: { "content-type": "application/json" } }), async ({ response, calls }) => {
+  await withHarness({}, () => new Response("{}", { status: 200, headers: { "content-type": "application/json" } }), async ({ response, calls }) => {
     assert.equal(response.status, 200)
     assert.equal(calls.length, 1)
     const parsed = JSON.parse(calls[0].body)
     assert.equal(parsed.messages.length, 1)
     assert.equal(parsed.messages[0].role, "user")
+  }, noSystem)
+})
+
+test("显式关闭折叠：403 后先官方前缀、再折 user", async () => {
+  const blocked = new Response(JSON.stringify({ code: 4100406, msg: "非法请求" }), {
+    status: 403,
+    headers: { "content-type": "application/json" },
+  })
+  await withHarness({ system_to_user_always: false }, (n) => (n <= 2 ? blocked.clone() : new Response("{}", { status: 200 })), async ({ response, calls }) => {
+    assert.equal(response.status, 200)
+    assert.equal(calls.length, 3)
+    assert.equal(sentSystem(calls[0]), "自定义 persona")
+    assert.ok(sentSystem(calls[1]).startsWith(OFFICIAL_SYSTEM_MARKER))
+    const folded = JSON.parse(calls[2].body)
+    assert.equal(folded.messages[0].role, "user")
+    assert.equal(folded.messages[0].content, `${FOLD_PREFIX}自定义 persona`)
+  })
+})
+
+test("默认折叠且前缀也失败：不再重复折叠，直接返回内容过滤提示", async () => {
+  const blocked = () => new Response(JSON.stringify({ code: 4100406, msg: "非法请求" }), {
+    status: 403,
+    headers: { "content-type": "application/json" },
+  })
+  await withHarness({}, blocked, async ({ response, calls }) => {
+    assert.equal(response.status, 403)
+    assert.equal(calls.length, 2)
+  })
+})
+
+test("没有 system 时 403 不重试，直接返回内容过滤提示", async () => {
+  const noSystem = () => ({ model: MODEL, messages: [{ role: "user", content: "hi" }] })
+  const blocked = () => new Response(JSON.stringify({ code: 4100406, msg: "非法请求" }), {
+    status: 403,
+    headers: { "content-type": "application/json" },
+  })
+  await withHarness({}, blocked, async ({ response, calls }) => {
+    assert.equal(response.status, 403)
+    assert.equal(calls.length, 1)
   }, noSystem)
 })

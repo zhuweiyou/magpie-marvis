@@ -16,6 +16,7 @@ import { normalizeTools } from "../marvis/tool-schema.mjs"
 import { normalizeParams } from "../marvis/params.mjs"
 import { InvalidImageError, normalizeMessages } from "../marvis/images.mjs"
 import { prependOfficialSystem } from "../marvis/system-prefix.mjs"
+import { foldSystemToUser } from "../marvis/system-to-user.mjs"
 import { requestGate } from "../marvis/request-gate.mjs"
 
 /**
@@ -38,7 +39,7 @@ const AUTH_EXPIRED = /4100403|登录态过期|未登录/
 /** 上游内容过滤拦截时的统一提示（本插件自己的 403 文案，不发给上游）。 */
 const CONTENT_FILTER_HINT =
   "上游内容过滤拦截（403）：系统提示词内容被上游拦下（不是密钥或登录问题）。" +
-  "插件已尝试在 system 前注入官方 Marvis 模板重试；仍失败时请检查请求里的 system / 上下文内容。"
+  "插件已尝试注入官方 Marvis 模板、把 system 折成 user 重试；仍失败时请检查请求里的 system / 上下文内容。"
 
 /** magpie 原生布尔插件选项：读不到或抛错就用 fallback */
 function optionBoolean(input, key, fallback = false) {
@@ -167,6 +168,9 @@ export function loaderHook(input, options = {}) {
       fetch: async (target, init) => {
         // ⚠ 每次请求都现读开关：magpie 的 option() 本来就是现查的，改了立刻生效
         const officialSystemAlways = optionBoolean(input, "official_system_always", false)
+        // 开了就发送前直接把 system 折成 user（默认，替代官方模板注入）；
+        // 不开时官方模板优先，仍被 403 拒才折 system 重试。
+        const systemToUserAlways = optionBoolean(input, "system_to_user_always", true)
         const url = typeof target === "string" ? target : target instanceof URL ? target.href : target.url
 
         // 文生图：magpie 的 draw 把 /images/generations 打到插件 baseURL 上。
@@ -310,13 +314,32 @@ export function loaderHook(input, options = {}) {
           }
         }
 
+        /**
+         * 403 第二级兜底：把 system / developer 折成前置 user 消息，重试一次。
+         *
+         * 上游对「存在非空 system」的判定收紧时，官方模板前缀也可能不被接受；
+         * 折成 user 后请求里不再有 system，指令仍保留在最前面。
+         */
+        const retryWithFoldedSystem = async (json) => {
+          const next = foldSystemToUser(json)
+          if (next === json) return null // 没有 system 可折
+          try {
+            const retry = await callUpstream(JSON.stringify(next))
+            return retry.ok ? normalizeStreaming(retry) : null
+          } catch {
+            return null
+          }
+        }
+
         // ⚠ 旧路由里模型 ID 是数组下标 `"0"…"7"`，上游只认槽位名。
         //   在这里做一次归一，旧路由不改配置也能继续用。
         let body = init?.body
         /** @type {string | null} 命中「明确不可用」名单的模型 ID */
         let unavailableModel = null
-        /** 解析后的请求体 —— 403 兜底重试要用它重建 body */
+        /** 归一化后的原始请求体（system 处理之前）—— 403 兜底重试用它重建 body */
         let requestJson = null
+        /** 本次请求首次对 system 做了什么："folded" | "prefixed" | "" */
+        let systemHandled = ""
         if (typeof body === "string") {
           let json = null
           try {
@@ -371,12 +394,22 @@ export function loaderHook(input, options = {}) {
               }
 
 
-              // 无条件注入：不等 403，所有带 system 的请求直接加官方前缀。
+              // 发送前处理 system，两种形态互斥：
+              //   official_system_always 显式打开 → 注入官方模板前缀（保留 system）；
+              //   否则 system_to_user_always（默认开）→ 折成前置 user；
+              //   两个都关 → 原样发送，等 403 后再兜底。
               if (officialSystemAlways) {
                 const prefixed = prependOfficialSystem(json)
                 if (prefixed !== json) {
                   json = prefixed
-                  requestJson = prefixed
+                  systemHandled = "prefixed"
+                  changed = true
+                }
+              } else if (systemToUserAlways) {
+                const folded = foldSystemToUser(json)
+                if (folded !== json) {
+                  json = folded
+                  systemHandled = "folded"
                   changed = true
                 }
               }
@@ -435,10 +468,18 @@ export function loaderHook(input, options = {}) {
         //   而 403 + 这个组合目前只出现在内容过滤上（模型无权限是 400「无效模型id」）。
         //   宁可多给一句「进群」，也不要把人甩回宿主那句「API 密钥无效」。
         if (response.status === 403 && /非法请求|permission_error/i.test(text)) {
-          // 官方 Marvis system 模板放在最前面。部分账号只认这个开头。
           if (requestJson) {
-            const retried = await retryWithOfficialSystemPrefix(requestJson)
-            if (retried) return retried
+            // 第一级：官方 Marvis system 模板放在最前面。部分账号只认这个开头。
+            // 本次已经注入过前缀就跳过，避免重复发同一形态。
+            if (systemHandled !== "prefixed") {
+              const retried = await retryWithOfficialSystemPrefix(requestJson)
+              if (retried) return retried
+            }
+            // 第二级：折成前置 user。本次已经折过就跳过。
+            if (systemHandled !== "folded") {
+              const folded = await retryWithFoldedSystem(requestJson)
+              if (folded) return folded
+            }
           }
           return errorResponse(403, "content_filtered", CONTENT_FILTER_HINT)
         }
