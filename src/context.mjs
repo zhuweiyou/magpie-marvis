@@ -154,6 +154,17 @@ export const PLUGIN_OPTIONS = Object.freeze([
       zh: "之后每个带 system 的请求都会把 system 折成最前面一条 user 消息再发送；没有 system 的请求不变。",
     },
   }),
+  Object.freeze({
+    key: "stream_smooth",
+    label: "Smooth streaming output (optional: paces text deltas instead of bursty chunks)",
+    labels: { zh: "平滑流式输出（可选：正文按节拍吐出，减少一段一段跳）" },
+    default: false,
+    placement: "top",
+    confirm: "Text deltas will be paced (adaptive, steady display lag about 0.8s, capped at 4s); tool calls, role, finish_reason, usage and [DONE] are passed through unchanged. Turn this off if anything looks wrong.",
+    confirms: {
+      zh: "之后正文与思考会按积压自适应节拍吐出（稳态滞后约 0.8 秒，最多 4 秒），工具调用/role/finish_reason/usage/[DONE] 原样透传。觉得不对就把它关掉。",
+    },
+  }),
 ])
 
 /** 已确认会持续失败、必须在本地拦截的模型 ID；其他旧槽位仍由上游判定。 */

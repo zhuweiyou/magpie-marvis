@@ -1,6 +1,6 @@
 import test from "node:test"
 import assert from "node:assert/strict"
-import { unpackToolCallStream } from "../src/marvis/tool-unpack-stream.mjs"
+import { unpackToolCallStream, pickChars } from "../src/marvis/tool-unpack-stream.mjs"
 
 const enc = new TextEncoder()
 const base = { id: "x", object: "chat.completion.chunk", created: 1, model: "m" }
@@ -9,47 +9,49 @@ const responseOf = (src) => new Response(new ReadableStream({
   start(c) { c.enqueue(enc.encode(src)); c.close() },
 }), { headers: { "content-type": "text/event-stream" } })
 
-async function collect(src, options) {
-  const startedAt = performance.now()
+async function readAll(src, options) {
   const out = await unpackToolCallStream(responseOf(src), options).text()
-  const elapsed = performance.now() - startedAt
-  let content = ""
+  const frames = []
   let done = false
-  for (const line of out.split("\n")) {
+  let blankLines = 0
+  for (const raw of out.split("\n")) {
+    const line = raw.replace(/\r$/, "")
+    if (line === "") { blankLines += 1; continue }
     if (!line.startsWith("data:")) continue
     const data = line.slice(5).trim()
     if (data === "[DONE]") { done = true; continue }
-    const p = JSON.parse(data)
-    const d = p.choices?.[0]?.delta ?? {}
-    if (typeof d.content === "string") content += d.content
+    frames.push(JSON.parse(data))
   }
-  return { content, done, elapsed }
+  return { frames, done, blankLines, raw: out }
 }
 
-test("默认不做节拍：一次到齐的文本流立即透传", async () => {
-  const prev = process.env.MARVIS_STREAM_SMOOTH
-  delete process.env.MARVIS_STREAM_SMOOTH
-  const src = ev({ ...base, choices: [{ index: 0, delta: { content: "你好世界" }, finish_reason: null }] }) + "data: [DONE]\n\n"
-  const { content, done, elapsed } = await collect(src, { packed: false })
-  if (prev === undefined) delete process.env.MARVIS_STREAM_SMOOTH
-  else process.env.MARVIS_STREAM_SMOOTH = prev
-  assert.equal(content, "你好世界")
-  assert.equal(done, true)
-  // 逐行 TransformStream 本身有毫秒级开销；这里只要求"明显没有节拍"（节拍版至少 300ms）
-  assert.ok(elapsed < 150, `default path should not pace, took ${elapsed}ms`)
+test("pickChars：积压越多每拍越多，并且有上限", () => {
+  assert.ok(pickChars(0) === 0)
+  const small = pickChars(20)
+  const big = pickChars(5000)
+  assert.ok(small >= 1 && small < big)
+  assert.ok(big <= 240)
 })
 
-test("explict smooth=true：文本按节拍展开，正文内容不变", async () => {
+test("默认（未打包、未开平滑）不改动响应", async () => {
+  const res = responseOf(ev({ ...base, choices: [{ index: 0, delta: { content: "你好" }, finish_reason: null }] }) + "data: [DONE]\n\n")
+  const same = unpackToolCallStream(res, { packed: false, smooth: false })
+  assert.equal(same, res)
+})
+
+test("开启平滑：文本被切片发出，拼回来与原文一致，且不额外空行", async () => {
   const pulse = "钟灵航空的鱼学会了记住事情，"
-  const src = Array.from({ length: 30 }, () => ev({ ...base, choices: [{ index: 0, delta: { content: pulse }, finish_reason: null }] }))
+  const src = Array.from({ length: 40 }, () => ev({ ...base, choices: [{ index: 0, delta: { content: pulse }, finish_reason: null }] }))
     .join("") + "data: [DONE]\n\n"
-  const { content, done, elapsed } = await collect(src, { packed: false, smooth: true })
+  const { frames, done, raw } = await readAll(src, { packed: false, smooth: true })
   assert.equal(done, true)
-  assert.equal(content, pulse.repeat(30))
-  assert.ok(elapsed > 40, `smooth path should pace, took ${elapsed}ms`)
+  const text = frames.map((f) => f.choices?.[0]?.delta?.content ?? "").join("")
+  assert.equal(text, pulse.repeat(40))
+  assert.ok(frames.length > 40, `应该切成多片，实际 ${frames.length} 片`)
+  assert.ok(!raw.includes("\n\n\n"), "不应该出现三连换行")
 })
 
-test("smooth 开启时工具调用仍被正确还原（两条路径不打架）", async () => {
+test("开启平滑时工具调用仍被正确还原", async () => {
   const args = '{"tool_name":"web_fetch","arguments":{"url":"https://example.com"}}'
   let src = ev({ ...base, choices: [{ index: 0, delta: { content: "好，去看一眼。" }, finish_reason: null }] })
   src += ev({ ...base, choices: [{ index: 0, delta: { tool_calls: [{ index: 0, id: "call_1", type: "function", function: { name: "invoke_mcp_tool", arguments: "" } }] }, finish_reason: null }] })
@@ -57,19 +59,36 @@ test("smooth 开启时工具调用仍被正确还原（两条路径不打架）"
     src += ev({ ...base, choices: [{ index: 0, delta: { tool_calls: [{ index: 0, function: { arguments: args.slice(i, i + 6) } }] }, finish_reason: null }] })
   }
   src += ev({ ...base, choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }] }) + "data: [DONE]\n\n"
-  const out = await unpackToolCallStream(responseOf(src), { packed: true, smooth: true }).text()
+  const { frames, done } = await readAll(src, { packed: true, smooth: true })
+  assert.equal(done, true)
   let name = null
   let argumentsText = ""
-  for (const line of out.split("\n")) {
-    if (!line.startsWith("data:")) continue
-    const data = line.slice(5).trim()
-    if (data === "[DONE]") continue
-    const p = JSON.parse(data)
-    for (const tc of p.choices?.[0]?.delta?.tool_calls ?? []) {
+  for (const f of frames) {
+    for (const tc of f.choices?.[0]?.delta?.tool_calls ?? []) {
       if (tc.function?.name) name = tc.function.name
       if (tc.function?.arguments) argumentsText += tc.function.arguments
     }
   }
   assert.equal(name, "web_fetch")
   assert.deepEqual(JSON.parse(argumentsText), { url: "https://example.com" })
+})
+
+test("模型直接吐真实工具名：参数原样保留，不拆壳成 {}", async () => {
+  const args = JSON.stringify({ file_path: "E:\\下载\\x.txt", content: "你好" })
+  let src = ev({ ...base, choices: [{ index: 0, delta: { tool_calls: [{ index: 0, id: "c2", type: "function", function: { name: "write", arguments: "" } }] }, finish_reason: null }] })
+  for (let i = 0; i < args.length; i += 5) {
+    src += ev({ ...base, choices: [{ index: 0, delta: { tool_calls: [{ index: 0, function: { arguments: args.slice(i, i + 5) } }] }, finish_reason: null }] })
+  }
+  src += ev({ ...base, choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }] }) + "data: [DONE]\n\n"
+  const { frames } = await readAll(src, { packed: true, smooth: false })
+  let name = null
+  let argumentsText = ""
+  for (const f of frames) {
+    for (const tc of f.choices?.[0]?.delta?.tool_calls ?? []) {
+      if (tc.function?.name) name = tc.function.name
+      if (tc.function?.arguments) argumentsText += tc.function.arguments
+    }
+  }
+  assert.equal(name, "write")
+  assert.deepEqual(JSON.parse(argumentsText), { file_path: "E:\\下载\\x.txt", content: "你好" })
 })

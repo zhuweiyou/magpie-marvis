@@ -173,6 +173,9 @@ export function loaderHook(input, options = {}) {
         // 开了就发送前直接把 system 折成 user（默认，替代官方模板注入）；
         // 不开时官方模板优先，仍被 403 拒才折 system 重试。
         const systemToUserAlways = optionBoolean(input, "system_to_user_always", true)
+        // 可选：平滑流式输出（插件卡上的开关，默认关）。环境变量 MARVIS_STREAM_SMOOTH=1 也认。
+        const streamSmooth = optionBoolean(input, "stream_smooth", false)
+          || String(process.env.MARVIS_STREAM_SMOOTH ?? "").trim() === "1"
         const url = typeof target === "string" ? target : target instanceof URL ? target.href : target.url
 
         // 文生图：magpie 的 draw 把 /images/generations 打到插件 baseURL 上。
@@ -307,11 +310,10 @@ export function loaderHook(input, options = {}) {
         const unpackResponse = (res) => {
           const ct = res.headers.get("content-type") ?? ""
           if (/event-stream|text\/plain/i.test(ct) && res.body) {
-            // 流式还原交给 tool-unpack-stream：缓冲 tool_call 分片，等 arguments 拼全后
-            // 一次性发出真实工具名 + 拆壳后的参数（原来的逐行改名在名字先到、参数后到时失效）。
-            // 未打包（无工具）的流也走这里：packed=false 时不动 tool_calls，
-            // 只有手动开启 MARVIS_STREAM_SMOOTH=1 才会顺带做正文/思考节拍。
-            return unpackToolCallStream(res, { packed: packedThisRequest })
+            // 打包时：交给 tool-unpack-stream 缓冲分片、流尾还原真实工具名 + 拆壳参数。
+            // 没打包时：只有开了 stream_smooth 才进转换器，否则原样逐字节透传。
+            if (!packedThisRequest && !streamSmooth) return res
+            return unpackToolCallStream(res, { packed: packedThisRequest, smooth: streamSmooth })
           }
           if (!packedThisRequest) return res
           // 非流式：一次性读 JSON（只在打包时才会读成功响应）
