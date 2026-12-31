@@ -305,13 +305,15 @@ export function loaderHook(input, options = {}) {
          * 没有打包时原样返回响应，一个字节都不动（成功响应绝不读流，见文件头 ⚠）。
          */
         const unpackResponse = (res) => {
-          if (!packedThisRequest) return res
           const ct = res.headers.get("content-type") ?? ""
           if (/event-stream|text\/plain/i.test(ct) && res.body) {
             // 流式还原交给 tool-unpack-stream：缓冲 tool_call 分片，等 arguments 拼全后
             // 一次性发出真实工具名 + 拆壳后的参数（原来的逐行改名在名字先到、参数后到时失效）。
-            return unpackToolCallStream(res, { packed: true })
+            // 未打包（无工具）的流也走这里：packed=false 时不动 tool_calls，
+            // 只有手动开启 MARVIS_STREAM_SMOOTH=1 才会顺带做正文/思考节拍。
+            return unpackToolCallStream(res, { packed: packedThisRequest })
           }
+          if (!packedThisRequest) return res
           // 非流式：一次性读 JSON（只在打包时才会读成功响应）
           return (async () => {
             let text = ""

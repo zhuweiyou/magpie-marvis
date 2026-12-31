@@ -15,8 +15,8 @@ const PACKED_NAME = "invoke_mcp_tool"
 
 // 正文/思考的「吐字节拍」：上游常把几十个 SSE 事件攒成一坨砸下来，界面就一段一段跳。
 // 这里把文本 delta 切成小片按固定节拍发；首片立即发（不增加首字延迟）。
-// 可用环境变量 MARVIS_STREAM_SMOOTH=0 关闭。
-const SMOOTH_BY_DEFAULT = () => false // 上游 PR：默认关闭节拍，仅作为可选能力保留
+// 默认不做节拍（不改变现有时延体验）；设 MARVIS_STREAM_SMOOTH=1 开启，=0 或不设都关闭。
+const SMOOTH_BY_DEFAULT = () => String(process.env.MARVIS_STREAM_SMOOTH ?? "").trim() === "1"
 const PACE = {
   content: { chars: 2, intervalMs: 12 },
   reasoning: { chars: 8, intervalMs: 10 },
