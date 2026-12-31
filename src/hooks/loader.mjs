@@ -18,6 +18,7 @@ import { InvalidImageError, normalizeMessages } from "../marvis/images.mjs"
 import { prependOfficialSystem } from "../marvis/system-prefix.mjs"
 import { foldSystemToUser } from "../marvis/system-to-user.mjs"
 import { packTools, unpackToolCall, PACKED_TOOL_NAME } from "../marvis/tool-pack.mjs"
+import { unpackToolCallStream } from "../marvis/tool-unpack-stream.mjs"
 import { requestGate } from "../marvis/request-gate.mjs"
 
 /**
@@ -307,26 +308,9 @@ export function loaderHook(input, options = {}) {
           if (!packedThisRequest) return res
           const ct = res.headers.get("content-type") ?? ""
           if (/event-stream|text\/plain/i.test(ct) && res.body) {
-            // 流式：TransformStream 逐行改写 SSE data
-            const decoder = new TextDecoder()
-            const encoder = new TextEncoder()
-            let buf = ""
-            const stream = res.body.pipeThrough(
-              new TransformStream({
-                transform(chunk, controller) {
-                  buf += decoder.decode(chunk, { stream: true })
-                  const lines = buf.split("\n")
-                  buf = lines.pop() ?? ""
-                  for (const line of lines) {
-                    controller.enqueue(encoder.encode(rewriteSseLine(line) + "\n"))
-                  }
-                },
-                flush(controller) {
-                  if (buf) controller.enqueue(encoder.encode(rewriteSseLine(buf) + "\n"))
-                },
-              }),
-            )
-            return new Response(stream, { status: res.status, headers: res.headers })
+            // 流式还原交给 tool-unpack-stream：缓冲 tool_call 分片，等 arguments 拼全后
+            // 一次性发出真实工具名 + 拆壳后的参数（原来的逐行改名在名字先到、参数后到时失效）。
+            return unpackToolCallStream(res, { packed: true })
           }
           // 非流式：一次性读 JSON（只在打包时才会读成功响应）
           return (async () => {
