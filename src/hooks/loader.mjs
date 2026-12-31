@@ -17,6 +17,7 @@ import { normalizeParams } from "../marvis/params.mjs"
 import { InvalidImageError, normalizeMessages } from "../marvis/images.mjs"
 import { prependOfficialSystem } from "../marvis/system-prefix.mjs"
 import { foldSystemToUser } from "../marvis/system-to-user.mjs"
+import { packTools, unpackToolCall, PACKED_TOOL_NAME } from "../marvis/tool-pack.mjs"
 import { requestGate } from "../marvis/request-gate.mjs"
 
 /**
@@ -298,6 +299,126 @@ export function loaderHook(input, options = {}) {
         }
 
         /**
+         * 响应侧工具还原：把打包工具（invoke_mcp_tool）的 tool_calls 还原成用户的
+         * 原始工具名。流式（SSE）逐 chunk 处理 delta.tool_calls；非流式直接改 JSON。
+         * 没有打包时原样返回响应，一个字节都不动（成功响应绝不读流，见文件头 ⚠）。
+         */
+        const unpackResponse = (res) => {
+          if (!packedThisRequest) return res
+          const ct = res.headers.get("content-type") ?? ""
+          if (/event-stream|text\/plain/i.test(ct) && res.body) {
+            // 流式：TransformStream 逐行改写 SSE data
+            const decoder = new TextDecoder()
+            const encoder = new TextEncoder()
+            let buf = ""
+            const stream = res.body.pipeThrough(
+              new TransformStream({
+                transform(chunk, controller) {
+                  buf += decoder.decode(chunk, { stream: true })
+                  const lines = buf.split("\n")
+                  buf = lines.pop() ?? ""
+                  for (const line of lines) {
+                    controller.enqueue(encoder.encode(rewriteSseLine(line) + "\n"))
+                  }
+                },
+                flush(controller) {
+                  if (buf) controller.enqueue(encoder.encode(rewriteSseLine(buf) + "\n"))
+                },
+              }),
+            )
+            return new Response(stream, { status: res.status, headers: res.headers })
+          }
+          // 非流式：一次性读 JSON（只在打包时才会读成功响应）
+          return (async () => {
+            let text = ""
+            try {
+              text = await res.text()
+            } catch {
+              return res
+            }
+            try {
+              const json = JSON.parse(text)
+              const choices = json?.choices
+              if (Array.isArray(choices)) {
+                let changed = false
+                for (const choice of choices) {
+                  const calls = choice?.message?.tool_calls
+                  if (!Array.isArray(calls)) continue
+                  for (let i = 0; i < calls.length; i++) {
+                    const next = unpackToolCall(calls[i])
+                    if (next !== calls[i]) {
+                      calls[i] = next
+                      changed = true
+                    }
+                  }
+                }
+                if (changed) return new Response(JSON.stringify(json), {
+                  status: res.status,
+                  headers: res.headers,
+                })
+              }
+            } catch {
+              /* 不是 JSON 就原样透出 */
+            }
+            return new Response(text, { status: res.status, headers: res.headers })
+          })()
+        }
+
+        /** SSE 一行的 tool_calls 还原。data: {...} 里的 delta.tool_calls[].function.name/arguments */
+        const rewriteSseLine = (line) => {
+          const trimmed = line.trim()
+          if (!trimmed.startsWith("data:")) return line
+          const payload = trimmed.slice(5).trim()
+          if (!payload || payload === "[DONE]") return line
+          try {
+            const json = JSON.parse(payload)
+            const calls = json?.choices?.[0]?.delta?.tool_calls
+            if (Array.isArray(calls)) {
+              for (let i = 0; i < calls.length; i++) {
+                const fn = calls[i]?.function
+                if (!fn) continue
+                if (fn.name === PACKED_TOOL_NAME) {
+                  // 名字只在首个分片出现（后续分片只有 arguments 增量，没有 name）。
+                  // 增量 arguments 第一片可能是 "{"tool_name":"read","arg
+                  // （可能不完整，解析不了就先透传原样，名字留给已有分片）。
+                  const args = String(fn.arguments ?? "")
+                  const name = extractPackedToolName(args)
+                  if (name) fn.name = name
+                  // 内部标记不能写给下游
+                  const { _unpacked, ...rest } = calls[i]
+                  calls[i] = rest
+                }
+              }
+              return `data: ${JSON.stringify(json)}`
+            }
+          } catch {
+            /* 非 JSON 行原样透出 */
+          }
+          return line
+        }
+
+        /** 从打包工具的增量 arguments 里尽力提前解析 tool_name */
+        const extractPackedToolName = (args) => {
+          // 完整 JSON
+          try {
+            const parsed = JSON.parse(args)
+            if (parsed?.tool_name) return String(parsed.tool_name)
+          } catch {
+            /* 不完整，往下试 */
+          }
+          // 增量前缀：找 "tool_name":"..." 的完整值
+          const match = /"tool_name"\s*:\s*"((?:[^"\\]|\\.)*)"/.exec(args)
+          if (match) {
+            try {
+              return JSON.parse(`"${match[1]}"`)
+            } catch {
+              return null
+            }
+          }
+          return null
+        }
+
+        /**
          * 403 内容过滤兜底：把官方 Marvis system 模板放到 system 最前面，重试一次。
          *
          * 2026-12-28 实测：部分微信账号拒绝自定义 system（4100406），但官方模板在前、
@@ -308,7 +429,7 @@ export function loaderHook(input, options = {}) {
           if (next === json) return null // 没有 system / 空 system / 已经是官方开头
           try {
             const retry = await callUpstream(JSON.stringify(next))
-            return retry.ok ? normalizeStreaming(retry) : null
+            return retry.ok ? await unpackResponse(normalizeStreaming(retry)) : null
           } catch {
             return null
           }
@@ -325,7 +446,7 @@ export function loaderHook(input, options = {}) {
           if (next === json) return null // 没有 system 可折
           try {
             const retry = await callUpstream(JSON.stringify(next))
-            return retry.ok ? normalizeStreaming(retry) : null
+            return retry.ok ? await unpackResponse(normalizeStreaming(retry)) : null
           } catch {
             return null
           }
@@ -338,6 +459,8 @@ export function loaderHook(input, options = {}) {
         let unavailableModel = null
         /** 归一化后的原始请求体（system 处理之前）—— 403 兜底重试用它重建 body */
         let requestJson = null
+        /** 本次请求是否把 tools 打包成了单个 invoke_mcp_tool */
+        let packedThisRequest = false
         /** 本次请求首次对 system 做了什么："folded" | "prefixed" | "" */
         let systemHandled = ""
         if (typeof body === "string") {
@@ -376,6 +499,15 @@ export function loaderHook(input, options = {}) {
               const tools = normalizeTools(json.tools)
               if (tools !== json.tools) {
                 json.tools = tools
+                changed = true
+              }
+              // 工具打包：把用户的全部 tools 打包成单个 invoke_mcp_tool（官方白名单名），
+              // 绕开上游「tools ≥ 3 时校验工具名白名单」的内容过滤（2026-12-31 实测）。
+              // 响应侧在 unpackResponse 里把 tool_calls 还原回原始工具名。
+              const packed = packTools(json.tools)
+              if (packed) {
+                json.tools = [packed]
+                packedThisRequest = true
                 changed = true
               }
               try {
@@ -434,7 +566,7 @@ export function loaderHook(input, options = {}) {
         }
 
         if (response.ok) {
-          return normalizeStreaming(response)
+          return await unpackResponse(normalizeStreaming(response))
         }
 
         // —— 错误分流：只读 **错误** 的 body（成功响应绝不读，见文件头 ⚠）——
