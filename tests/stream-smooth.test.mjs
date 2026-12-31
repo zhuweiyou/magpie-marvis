@@ -92,3 +92,74 @@ test("模型直接吐真实工具名：参数原样保留，不拆壳成 {}", as
   assert.equal(name, "write")
   assert.deepEqual(JSON.parse(argumentsText), { file_path: "E:\\下载\\x.txt", content: "你好" })
 })
+
+test("上游断流：不同下游伪装成正常结束，而是把错误传出去", async () => {
+  const boom = new Error("upstream boom")
+  const res = new Response(new ReadableStream({
+    async start(c) {
+      // 先给一帧正文，再让上游读抛错（模拟连接被重置）
+      c.enqueue(enc.encode(ev({ ...base, choices: [{ index: 0, delta: { content: "开头" }, finish_reason: null }] })))
+      await new Promise((r) => setTimeout(r, 10))
+      c.error(boom)
+    },
+  }), { headers: { "content-type": "text/event-stream" } })
+
+  const reader = unpackToolCallStream(res, { packed: false, smooth: true }).body.getReader()
+  let received = ""
+  await assert.rejects(async () => {
+    while (true) {
+      const { value, done } = await reader.read()
+      if (done) return
+      received += new TextDecoder().decode(value)
+    }
+  }, /upstream boom/)
+  // 节拍会把「开头」切成两片，这里只要求断流前的内容确实已经露头
+  assert.ok(received.includes('"content":"开"'), "断流前已收到的正文应该已经下发")
+  assert.ok(!received.includes("[DONE]"), "不应该伪造 [DONE]")
+})
+
+test("同帧既有正文又有 tool_calls：不泄漏 invoke_mcp_tool 包装名", async () => {
+  const args = '{"tool_name":"read","arguments":{"file_path":"E:\\\\a.txt"}}'
+  const mixedArgs = `{"tool_name":"read","arguments":{"file_path":"E:\\\\a.txt"}}`
+  let src = ev({
+    ...base,
+    choices: [{
+      index: 0,
+      delta: {
+        content: "佳佳先读一下。",
+        tool_calls: [{ index: 0, id: "c3", type: "function", function: { name: "invoke_mcp_tool", arguments: mixedArgs } }],
+      },
+      finish_reason: null,
+    }],
+  })
+  src += ev({ ...base, choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }] }) + "data: [DONE]\n\n"
+  void args
+
+  for (const smooth of [false, true]) {
+    const { frames, raw } = await readAll(src, { packed: true, smooth })
+    assert.ok(!raw.includes('"invoke_mcp_tool"'), `smooth=${smooth} 时不该把包装名透给下游`)
+    const names = []
+    let argumentsText = ""
+    for (const f of frames) {
+      for (const tc of f.choices?.[0]?.delta?.tool_calls ?? []) {
+        if (tc.function?.name) names.push(tc.function.name)
+        if (tc.function?.arguments) argumentsText += tc.function.arguments
+      }
+    }
+    assert.deepEqual(names, ["read"], `smooth=${smooth} 时工具名应只还原一次`)
+    assert.deepEqual(JSON.parse(argumentsText), { file_path: "E:\\a.txt" })
+  }
+})
+
+test("多 choice 不做节拍：原样透传，不重复下发其他 choice 的正文", async () => {
+  const chunk = {
+    ...base,
+    choices: [
+      { index: 0, delta: { content: "甲" }, finish_reason: null },
+      { index: 1, delta: { content: "乙" }, finish_reason: null },
+    ],
+  }
+  const src = ev(chunk) + "data: [DONE]\n\n"
+  const { frames } = await readAll(src, { packed: false, smooth: true })
+  assert.equal(frames.length, 1, `多 choice 应该一帧原样透传，实际 ${frames.length} 帧`)
+})

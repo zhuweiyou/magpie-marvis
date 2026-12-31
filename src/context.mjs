@@ -160,9 +160,9 @@ export const PLUGIN_OPTIONS = Object.freeze([
     labels: { zh: "平滑流式输出（可选：正文按节拍吐出，减少一段一段跳）" },
     default: false,
     placement: "top",
-    confirm: "Text deltas will be paced (adaptive, steady display lag about 0.8s, capped at 4s); tool calls, role, finish_reason, usage and [DONE] are passed through unchanged. Turn this off if anything looks wrong.",
+    confirm: "Text deltas will be paced adaptively: steady display lag about 0.8s, and at most 240 characters per 20ms tick (12,000 chars/s), so backlog beyond roughly 9,600 characters takes proportionally longer to display. Tool calls, role, finish_reason, usage and [DONE] are passed through unchanged. Turn this off if anything looks wrong.",
     confirms: {
-      zh: "之后正文与思考会按积压自适应节拍吐出（稳态滞后约 0.8 秒，最多 4 秒），工具调用/role/finish_reason/usage/[DONE] 原样透传。觉得不对就把它关掉。",
+      zh: "之后正文与思考会按积压自适应节拍吐出：稳态滞后约 0.8 秒，单拍最多 240 字（约 1.2 万字/秒），积压超过约 9600 字时滞后会按比例变长。工具调用/role/finish_reason/usage/[DONE] 原样透传。觉得不对就把它关掉。",
     },
   }),
 ])

@@ -7,15 +7,18 @@
 //
 // 节拍（默认关，需显式开启）：上游常把几十个 SSE 事件攒成一坨砸下来，界面一段一段跳。
 // 开启后只切分 `delta.content` / `delta.reasoning*`，其余帧原样透传；节拍按「当前积压」
-// 自适应（cps = backlog / CATCHUP），积压多就快、少就慢，滞后封顶 MAX_LAG_S。
+// 自适应（每拍发 backlog / CATCHUP 那么多字），积压多就快、少就慢。
 
 const PACKED_NAME = "invoke_mcp_tool"
 const TEXT_FIELDS = ["reasoning_content", "reasoning", "reasoning_text", "content"]
 
-/** 每 TICK_MS 唤醒一次；目标把显示滞后压到 CATCHUP_S 秒内；积压超过 MAX_LAG_S 秒就全速清。 */
+/**
+ * 每 TICK_MS 唤醒一次，目标是让显示滞后稳定在 CATCHUP_S 秒。
+ * 单拍上限 MAX_CHARS_PER_TICK 是吞吐天花板：12,000 字/秒，
+ * 也就是积压超过 CATCHUP_S * 12000 ≈ 9600 字时，滞后会开始超过 CATCHUP_S（10 万字实测约 8.3 秒）。
+ */
 const TICK_MS = 20
 const CATCHUP_S = 0.8
-const MAX_LAG_S = 4
 const MAX_CHARS_PER_TICK = 240
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, Math.max(0, ms)))
@@ -65,16 +68,14 @@ export function unwrapArguments(args) {
 }
 
 /**
- * 这一拍发多少字。按积压自适应：积压 N 字、希望 CATCHUP_S 秒内追平，
- * 则每拍发 N / (CATCHUP_S / TICK_MS)；积压折合滞后超过 MAX_LAG_S 就加速清空。
+ * 这一拍发多少字：积压 N 字、希望 CATCHUP_S 秒内追平，则每拍发 N / (CATCHUP_S / TICK_MS)。
+ * 上限 MAX_CHARS_PER_TICK；积压再大也只是贴着上限跑，不会让单帧过大。
  */
 export function pickChars(backlog) {
   if (backlog <= 0) return 0
   const ticksPerCatchup = Math.max(1, (CATCHUP_S * 1000) / TICK_MS)
   const steady = Math.ceil(backlog / ticksPerCatchup)
-  const lagSeconds = (backlog / Math.max(1, steady)) * (TICK_MS / 1000)
-  const base = lagSeconds > MAX_LAG_S ? Math.ceil(backlog / 2) : steady
-  return Math.min(MAX_CHARS_PER_TICK, Math.max(1, base))
+  return Math.min(MAX_CHARS_PER_TICK, Math.max(1, steady))
 }
 
 /**
@@ -105,6 +106,8 @@ export function unpackToolCallStream(res, options = {}) {
   let closed = false
   let cancelled = false
   let readerDone = false
+  /** 上游读失败时存这里：不能伪装成正常结束，要用 controller.error() 传给下游 */
+  let streamError = null
   let controllerRef = null
   const waiters = []
 
@@ -127,6 +130,8 @@ export function unpackToolCallStream(res, options = {}) {
       return true
     } catch {
       cancelled = true
+      // 写不进去说明下游已经没了：顺手把上游读也停掉，别让它空转
+      try { reader.cancel().catch(() => {}) } catch { /* 忽略 */ }
       return false
     }
   }
@@ -154,6 +159,13 @@ export function unpackToolCallStream(res, options = {}) {
   }
 
   const hasText = (delta) => TEXT_FIELDS.some((f) => typeof delta?.[f] === "string" && delta[f] !== "")
+
+  /** 把 delta 里的文本字段抹成空串（正文已经发过，收尾帧不该再带一遍） */
+  const blankText = (delta) => {
+    const out = {}
+    for (const f of TEXT_FIELDS) if (typeof delta?.[f] === "string") out[f] = ""
+    return out
+  }
 
   const pushText = (payload, choice, field, value) => {
     const chars = Array.from(value)
@@ -197,6 +209,19 @@ export function unpackToolCallStream(res, options = {}) {
     const toolCalls = Array.isArray(delta.tool_calls) ? delta.tool_calls : []
     const finish = choice?.finish_reason ?? null
 
+    /** 把首 choice 的 delta 换成干净版（不含 tool_calls）后发出；开了节拍就按节拍吐。 */
+    const emitSanitized = (nextPayload, cleanDelta, nextChoices) => {
+      const fields = TEXT_FIELDS.filter((f) => typeof cleanDelta[f] === "string" && cleanDelta[f] !== "")
+      if (smooth && nextChoices.length === 1 && fields.length > 0) {
+        const cleanChoice = { ...nextChoices[0], delta: cleanDelta, finish_reason: null }
+        for (const field of fields) pushText(nextPayload, cleanChoice, field, cleanDelta[field])
+      } else {
+        const outChoices = nextChoices.map((c, i) => (i === 0 ? { ...c, delta: cleanDelta } : c))
+        queue.push({ kind: "raw", text: `data: ${JSON.stringify({ ...nextPayload, choices: outChoices })}\n\n` })
+      }
+      wake()
+    }
+
     if (packed && toolCalls.length > 0) {
       for (const call of toolCalls) {
         const index = Number.isFinite(call?.index) ? call.index : 0
@@ -213,6 +238,22 @@ export function unpackToolCallStream(res, options = {}) {
       const restDelta = { ...delta }
       delete restDelta.tool_calls
       if (!hasText(restDelta) && !finish) return // 纯工具帧：吞掉，等流尾统一还原
+
+      // 同帧既有正文又有 tool_calls：正文照发，但必须先把 tool_calls 摘掉再放行，
+      // 否则下游会先收到一条 `invoke_mcp_tool`（就是 #19 要消灭的 unknown tool），
+      // 流尾 flushTools 再还原一次，变成重复。这里只发干净正文，还原留给流尾。
+      if (hasText(restDelta)) {
+        emitSanitized(payload, restDelta, choices)
+        if (!finish) return
+        // 有 finish 的话，工具帧还在 pendingTools 里没发，下面 flushTools + 空 delta 收尾
+        flushTools()
+        const nextChoices = choices.map((c, i) =>
+          i === 0 ? { ...c, delta: blankText(restDelta), finish_reason: finish } : c,
+        )
+        queue.push({ kind: "raw", text: `data: ${JSON.stringify({ ...payload, choices: nextChoices })}\n\n` })
+        wake()
+        return
+      }
     }
 
     if (finish) {
@@ -225,7 +266,9 @@ export function unpackToolCallStream(res, options = {}) {
       return
     }
 
-    if (smooth && toolCalls.length === 0) {
+    // 多 choice 一律原样透传：切片只会替换首 choice 的 delta，其余 choice 的正文
+    // 会跟着每个切片重复下发，所以这里不做节拍。
+    if (smooth && toolCalls.length === 0 && choices.length === 1) {
       const fields = TEXT_FIELDS.filter((f) => typeof delta[f] === "string" && delta[f] !== "")
       if (fields.length > 0) {
         for (const field of fields) pushText(payload, choice, field, delta[field])
@@ -258,17 +301,30 @@ export function unpackToolCallStream(res, options = {}) {
           buf = buf.slice(nl + 1)
         }
       }
-    } catch {
-      // 上游断流：不伪装成正常结束
-      cancelled = true
+    } catch (err) {
+      // 上游断流：不伪装成正常结束。记下错误，交给 drainLoop 用 controller.error() 传下去
+      // （手写 reader 后 pipeThrough 那种自动传播没有了，光设 cancelled 会让流停在半开状态）。
+      // 注意不能设 cancelled：那个标志会挡住剩余正文的下发，也会让 drainLoop 提前收工；
+      // 已经收到的正文应该先放完，再 error。
+      streamError = err instanceof Error ? err : new Error(String(err))
       wake()
     }
   }
 
   const drainLoop = async () => {
     try {
-      while (!closed && !cancelled) {
+      while (!closed) {
         if (queue.length === 0) {
+          if (streamError) {
+            closed = true
+            try { controllerRef.error(streamError) } catch { /* 已关 */ }
+            return
+          }
+          if (cancelled) {
+            closed = true
+            try { controllerRef.close() } catch { /* 下游已取消 */ }
+            return
+          }
           if (readerDone) {
             closed = true
             try { controllerRef.close() } catch { /* 已关 */ }
@@ -299,7 +355,8 @@ export function unpackToolCallStream(res, options = {}) {
         for (const f of TEXT_FIELDS) if (f !== item.field && typeof delta[f] === "string") delta[f] = ""
         const choices = (item.payload?.choices ?? []).map((c, i) => (i === 0 ? { ...c, delta, finish_reason: null } : c))
         if (!safeEnqueue(`data: ${JSON.stringify({ ...item.payload, choices })}\n\n`)) return
-        if (smooth && pendingChars > 0) await sleep(TICK_MS)
+        // 节拍：队列里还有东西就等一拍，避免同一毫秒里连发两片（成对抖动）
+        if (smooth && (pendingChars > 0 || queue.length > 0)) await sleep(TICK_MS)
       }
     } catch {
       cancelled = true
