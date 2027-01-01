@@ -227,6 +227,48 @@ test("流式桥接响应：正文以 <tool_call> 开头时缓冲并在流尾还�
   }, toolsBody)
 })
 
+test("流式桥接响应：开头缓冲期间上游 finish 帧不透出（空 stop 帧会触发网关判空回复 502）", async () => {
+  const toolsBody = () => ({
+    model: MODEL,
+    messages: [{ role: "user", content: "读文件" }],
+    tools: [{ type: "function", function: { name: "read", description: "读", parameters: { type: "object", properties: { path: { type: "string" } } } } }],
+  })
+  const chunk = (delta, finish = null) => ({
+    id: "x", object: "chat.completion.chunk", model: "m",
+    choices: [{ index: 0, delta, finish_reason: finish }],
+  })
+  // 完整正文 = <tool_call>{...}</tool_call>，正文开头即命中缓冲路径（decided=false），
+  // 上游的 finish 帧（stop）在缓冲期到达时必须被扣住
+  const full = '<tool_call>{"name":"read","arguments":{"path":"/tmp/a.txt"}}</tool_call>'
+  let src = ""
+  for (let i = 0; i < full.length; i += 6) {
+    src += `data: ${JSON.stringify(chunk({ content: full.slice(i, i + 6) }))}\n\n`
+  }
+  // 与实拍一致：先发 finish 帧，再发 [DONE]，tool_calls 由流尾 flush 还原
+  src += `data: ${JSON.stringify(chunk({}, "stop"))}\n\ndata: [DONE]\n\n`
+  await withHarness(() => new Response(src, { status: 200, headers: { "content-type": "text/event-stream" } }), async ({ response }) => {
+    assert.equal(response.status, 200)
+    const text = await response.text()
+    const finishes = []
+    const callsFound = []
+    for (const line of text.split("\n")) {
+      if (!line.startsWith("data:")) continue
+      const p = line.slice(5).trim()
+      if (!p || p === "[DONE]") continue
+      const d = JSON.parse(p)
+      const ch = d.choices?.[0]
+      // 首个带 finish_reason 的帧必须就是 tool_calls——不能先漏出空 delta 的 stop 帧
+      if (ch?.finish_reason) finishes.push({ finish: ch.finish_reason, hasContent: typeof ch.delta?.content === "string" && ch.delta.content !== "" })
+      for (const tc of ch?.delta?.tool_calls ?? []) callsFound.push(tc)
+    }
+    assert.equal(finishes.length, 1, `finish 帧只应出现一次，实际: ${JSON.stringify(finishes)}`)
+    assert.equal(finishes[0].finish, "tool_calls")
+    assert.equal(callsFound.length, 1)
+    assert.equal(callsFound[0].function.name, "read")
+    assert.deepEqual(JSON.parse(callsFound[0].function.arguments), { path: "/tmp/a.txt" })
+  }, toolsBody)
+})
+
 test("流式桥接响应：普通文本零缓冲直通（不误伤正常回答）", async () => {
   const toolsBody = () => ({
     model: MODEL,

@@ -513,6 +513,10 @@ export function loaderHook(input, options = {}) {
             }
             if (finish !== null) {
               finishSeen = finish
+              // 还在开头缓冲（疑似 <tool_call> / JSON）时不能先发 finish 帧：
+              // 正文全在 textBuf 里，此时发出去网关只看到 finish_reason=stop 且无内容，
+              // 会判「空回复」把这一路 502 掉；流尾 emitToolCalls() 会统一发 finish 帧
+              if (!decided) return
               if (mid.inBlock()) {
                 // 块还没闭合（如 <tool_call> 缺闭合标签）：先扣住 finish 帧，
                 // 否则客户端先收到 stop，后面流尾还原出来的 tool_calls 会被忽略
