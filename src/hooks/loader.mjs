@@ -18,6 +18,7 @@ import { InvalidImageError, normalizeMessages } from "../marvis/images.mjs"
 import { prependOfficialSystem } from "../marvis/system-prefix.mjs"
 import {
   buildBridgeBody,
+  toolChoiceMode,
   parseBridgedToolCalls,
   applyBridgeCalls,
   looksLikeToolCallStart,
@@ -343,7 +344,9 @@ export function loaderHook(input, options = {}) {
               }
               try {
                 const json = JSON.parse(text)
-                if (applyBridgeCalls(json) > 0) {
+                const tools = Array.isArray(requestJson?.tools) ? requestJson.tools : undefined
+                const result = applyBridgeCalls(json, { tools, dropCalls: suppressToolCalls })
+                if (result.changed) {
                   return new Response(JSON.stringify(json), { status: res.status, headers: res.headers })
                 }
               } catch {
@@ -373,8 +376,10 @@ export function loaderHook(input, options = {}) {
         const bridgeStreamResponse = (res) => {
           const decoder = new TextDecoder()
           const encoder = new TextEncoder()
-          /** 工具定义（只为 DSML 参数按 schema 还原类型；取不到也无妨） */
+          /** 工具定义（DSML 参数按 schema 还原类型 + 工具名白名单；取不到也无妨） */
           const bridgeTools = Array.isArray(requestJson?.tools) ? requestJson.tools : undefined
+          /** 客户端本轮禁止调工具：解析出的调用一律丢弃（只剥标记、不生成 tool_calls 帧） */
+          const dropCalls = suppressToolCalls
           let sseBuf = ""
           let textBuf = "" // 疑似工具调用的正文缓冲
           let decided = false // 是否已判定为普通文本（判定后零缓冲直通）
@@ -388,6 +393,7 @@ export function loaderHook(input, options = {}) {
           /** 中途块还原出的 tool_calls 帧（index 接着已下发的数） */
           const emitMidToolCalls = (controller, calls) => {
             if (!calls.length) return
+            if (dropCalls) return // tool_choice:"none"：块已从正文吞掉，但不产生任何可执行调用
             const startIdx = midCalls
             midCalls += calls.length
             const base = meta && typeof meta === "object" ? meta : { object: "chat.completion.chunk" }
@@ -427,7 +433,7 @@ export function loaderHook(input, options = {}) {
 
           const emitToolCalls = (controller) => {
             const { calls, rest } = parseBridgedToolCalls(textBuf, bridgeTools)
-            if (calls.length > 0) {
+            if (calls.length > 0 && !dropCalls) {
               const base = meta && typeof meta === "object" ? meta : { object: "chat.completion.chunk" }
               const payload = {
                 ...base,
@@ -594,6 +600,8 @@ export function loaderHook(input, options = {}) {
         let requestJson = null
         /** 本次请求是否走了文本桥接（tools 已摊平，响应需要解析还原） */
         let bridgedThisRequest = false
+        /** 客户端本轮禁止调工具（tool_choice:"none"）——桥接但**不注入协议、不还原 calls** */
+        let suppressToolCalls = false
         if (typeof body === "string") {
           let json = null
           try {
@@ -635,7 +643,11 @@ export function loaderHook(input, options = {}) {
               // 文本桥接（2027-01-01 起上游拒绝任何非空 tools 字段，issue #22）：
               // 删 tools / tool_choice，工具定义与协议写进 system 固定前缀（issue #31），历史摊平成文本。
               // 响应侧在 unpackResponse 里解析 <tool_call> 还原成标准 tool_calls。
-              const bridged = buildBridgeBody(json)
+              //
+              // ⚠ tool_choice:"none"（客户端禁止本轮调工具）：字段照样删（上游硬拒 tools），
+              //   但不注入调用协议、响应侧也不还原 tool_calls——否则把「不许调」改写成「可以调」。
+              suppressToolCalls = toolChoiceMode(json) === "none"
+              const bridged = buildBridgeBody(json, { suppressToolCalls })
               if (bridged) {
                 json = bridged
                 bridgedThisRequest = true
@@ -727,8 +739,9 @@ export function loaderHook(input, options = {}) {
         if (response.status === 403 && /非法请求|permission_error/i.test(text)) {
           // 官方前缀已在首发无条件注入；折 user 已被上游否定（2027-01-01 起无效）。
           // 兜底：首发若因结构异常没桥接成功，这里用 requestJson 再桥接一次。
+          // tool_choice:"none" 的约束同样带进重试，否则兜底一次就把「不许调」放开。
           if (requestJson && !bridgedThisRequest) {
-            const bridged = buildBridgeBody(requestJson)
+            const bridged = buildBridgeBody(requestJson, { suppressToolCalls })
             if (bridged) {
               const withPrefix = prependOfficialSystem(bridged)
               const retryBody = withPrefix !== bridged ? withPrefix : bridged

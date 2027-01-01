@@ -1158,3 +1158,123 @@ test("parseBridgedToolCalls & 流式：正文普通/配对/示例标签原样保
     }
   }
 })
+// ── 2027-01-01：工具名白名单 + tool_choice 约束 ──────────────────────────────
+
+test("parseBridgedToolCalls：不在本轮 tools 里的工具名被丢弃（防幻觉调用）", async () => {
+  const { parseBridgedToolCalls } = await import("../src/marvis/tool-bridge.mjs")
+  const tools = [
+    { type: "function", function: { name: "read", parameters: { type: "object", properties: {} } } },
+    { type: "function", function: { name: "bash", parameters: { type: "object", properties: {} } } },
+  ]
+  // 模型吐了一个客户端从没声明的工具名（上下文残留 / 拼错 / 别人的工具）
+  const raw = '<tool_call>{"name":"delete_everything","arguments":{}}</tool_call>'
+  const { calls, rest } = parseBridgedToolCalls(raw, tools)
+  assert.equal(calls.length, 0, "未知工具名不应还原成可执行调用")
+  assert.equal(rest, "", "块仍要从正文剥掉，不能把协议文本透给客户端")
+  // 声明过的名字照常还原
+  const ok = parseBridgedToolCalls('<tool_call>{"name":"read","arguments":{"p":"/a"}}</tool_call>', tools)
+  assert.equal(ok.calls.length, 1)
+  assert.equal(ok.calls[0].name, "read")
+})
+
+test("parseBridgedToolCalls：未传 tools 时不过滤工具名（清洗历史等场景）", async () => {
+  const { parseBridgedToolCalls } = await import("../src/marvis/tool-bridge.mjs")
+  const raw = '<tool_call>{"name":"anything","arguments":{}}</tool_call>'
+  assert.equal(parseBridgedToolCalls(raw).calls.length, 1)
+  assert.equal(parseBridgedToolCalls(raw, []).calls.length, 1)
+})
+
+test("toolChoiceMode：三种协议的取值归一", async () => {
+  const { toolChoiceMode } = await import("../src/marvis/tool-bridge.mjs")
+  assert.equal(toolChoiceMode({ tool_choice: "none" }), "none")
+  assert.equal(toolChoiceMode({ tool_choice: "NONE" }), "none")
+  assert.equal(toolChoiceMode({ tool_choice: "auto" }), "auto")
+  assert.equal(toolChoiceMode({ tool_choice: "required" }), "required")
+  // OpenAI 指定具体工具
+  assert.equal(toolChoiceMode({ tool_choice: { type: "function", function: { name: "read" } } }), "required")
+  // Anthropic
+  assert.equal(toolChoiceMode({ tool_choice: { type: "none" } }), "none")
+  assert.equal(toolChoiceMode({ tool_choice: { type: "auto" } }), "auto")
+  assert.equal(toolChoiceMode({ tool_choice: { type: "any" } }), "required")
+  assert.equal(toolChoiceMode({ tool_choice: { type: "tool", name: "read" } }), "required")
+  // 未指定 / 不认识
+  assert.equal(toolChoiceMode({}), null)
+  assert.equal(toolChoiceMode({ tool_choice: "whatever" }), null)
+  assert.equal(toolChoiceMode(null), null)
+})
+
+test("buildBridgeBody：tool_choice:none 时删 tools 但不注入调用协议", async () => {
+  const { buildBridgeBody } = await import("../src/marvis/tool-bridge.mjs")
+  const tools = [{ type: "function", function: { name: "read", description: "读", parameters: { type: "object", properties: {} } } }]
+  const base = { model: "m", messages: [{ role: "user", content: "hi" }], tools }
+  // 默认：注入协议
+  const auto = buildBridgeBody(base, {})
+  assert.match(auto.messages[0].content, /【工具调用协议】/)
+  // none：tools 仍删，但协议不注入
+  const none = buildBridgeBody(base, { suppressToolCalls: true })
+  assert.equal(none.tools, undefined)
+  assert.equal(none.tool_choice, undefined)
+  assert.doesNotMatch(none.messages.map((m) => (typeof m.content === "string" ? m.content : "")).join("\n"), /【工具调用协议】/)
+})
+
+test("applyBridgeCalls：dropCalls 时只剥标记、不生成 tool_calls", async () => {
+  const { applyBridgeCalls } = await import("../src/marvis/tool-bridge.mjs")
+  const mk = () => ({
+    choices: [{ index: 0, finish_reason: "stop", message: { role: "assistant", content: '好的\n<tool_call>{"name":"read","arguments":{"p":"/a"}}</tool_call>' } }],
+  })
+  // 正常：还原成 tool_calls
+  const normal = mk()
+  const r1 = applyBridgeCalls(normal)
+  assert.equal(r1.calls, 1)
+  assert.equal(r1.changed, true)
+  assert.equal(normal.choices[0].message.tool_calls[0].function.name, "read")
+  assert.equal(normal.choices[0].finish_reason, "tool_calls")
+  // dropCalls：不还原，finish_reason 保持 stop，但标记被剥掉
+  const suppressed = mk()
+  const r2 = applyBridgeCalls(suppressed, { dropCalls: true })
+  assert.equal(r2.calls, 0)
+  assert.equal(r2.changed, true)
+  assert.equal(suppressed.choices[0].message.tool_calls, undefined)
+  assert.equal(suppressed.choices[0].finish_reason, "stop")
+  assert.equal(suppressed.choices[0].message.content, "好的")
+})
+
+test("loader：tool_choice:none 的带 tools 请求——上游收到无 tools 无协议的 body", async () => {
+  const toolsBody = () => ({
+    model: MODEL,
+    messages: [{ role: "user", content: "hi" }],
+    tools: [{ type: "function", function: { name: "read", description: "读", parameters: { type: "object", properties: {} } } }],
+    tool_choice: "none",
+  })
+  await withHarness(() => new Response("{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}", { status: 200, headers: { "content-type": "application/json" } }), async ({ response, calls }) => {
+    assert.equal(response.status, 200)
+    assert.equal(calls.length, 1)
+    const parsed = JSON.parse(calls[0].body)
+    assert.equal(parsed.tools, undefined, "上游仍要收到无 tools（上游硬拒）")
+    assert.equal(parsed.tool_choice, undefined)
+    const all = parsed.messages.map((m) => (typeof m.content === "string" ? m.content : "")).join("\n")
+    assert.doesNotMatch(all, /【工具调用协议】/, "tool_choice:none 不应注入调用协议")
+    const json = await response.json()
+    assert.equal(json.choices[0].message.tool_calls, undefined, "响应侧不得产出可执行调用")
+  }, toolsBody)
+})
+
+test("loader：tool_choice:auto 的带 tools 请求照常桥接并还原", async () => {
+  const toolsBody = () => ({
+    model: MODEL,
+    messages: [{ role: "user", content: "读文件" }],
+    tools: [{ type: "function", function: { name: "read", description: "读", parameters: { type: "object", properties: { p: { type: "string" } } } } }],
+    tool_choice: "auto",
+  })
+  const reply = { choices: [{ index: 0, finish_reason: "stop", message: { role: "assistant", content: '<tool_call>{"name":"read","arguments":{"p":"/a"}}</tool_call>' } }] }
+  await withHarness(() => new Response(JSON.stringify(reply), { status: 200, headers: { "content-type": "application/json" } }), async ({ response, calls }) => {
+    assert.equal(response.status, 200)
+    const parsed = JSON.parse(calls[0].body)
+    const all = parsed.messages.map((m) => (typeof m.content === "string" ? m.content : "")).join("\n")
+    assert.match(all, /【工具调用协议】/, "auto 仍要注入协议")
+    const json = await response.json()
+    assert.equal(json.choices[0].message.tool_calls[0].function.name, "read")
+    assert.equal(json.choices[0].finish_reason, "tool_calls")
+  }, toolsBody)
+})
+

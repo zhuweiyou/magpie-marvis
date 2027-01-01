@@ -379,12 +379,41 @@ export function injectBridgeSystemPrompt(messages, prompt) {
 }
 
 /**
+ * 客户端本轮的工具选择约束归一。
+ *
+ * chat 形态："none" / "auto" / "required"，或 `{type:"function",function:{name:"X"}}`；
+ * Anthropic 形态：`{type:"auto"|"any"|"tool"|"none"}`；Responses 形态：`"none"|"auto"|"required"`。
+ * 返回 "none" / "required" / "auto" / null（未指定或不认识）。
+ */
+export function toolChoiceMode(body) {
+  const tc = body?.tool_choice
+  if (typeof tc === "string") {
+    const s = tc.trim().toLowerCase()
+    if (s === "none" || s === "auto" || s === "required") return s
+    return null
+  }
+  if (tc && typeof tc === "object") {
+    const type = typeof tc.type === "string" ? tc.type.trim().toLowerCase() : ""
+    if (type === "none") return "none"
+    if (type === "auto") return "auto"
+    // Anthropic: any / tool；OpenAI: required / {type:"function"}
+    if (type === "any" || type === "required" || type === "function" || type === "tool") return "required"
+  }
+  return null
+}
+
+/**
  * 构造桥接请求体：删 tools 等字段、摊平历史。
  * chat 形态把协议写进 system 固定前缀；anthropic / responses（顶层 system / instructions）
  * 维持原逻辑（协议追加到最后一条 user）。
  * 原样返回 null 表示无需桥接（没有工具或没有 messages）。
+ *
+ * opts.suppressToolCalls：客户端本轮禁止调工具（tool_choice:"none"）。
+ * tools 字段仍要删（上游硬性拒绝任何非空 tools，issue #22），但**不注入调用协议**——
+ * 否则等于把「别调工具」改写成「可以调」，响应侧还会把模型吐的 <tool_call> 还原成
+ * 真调用交回去，客户端的约束被完全吃掉。历史摊平 / 协议残留剥离照常做。
  */
-export function buildBridgeBody(json) {
+export function buildBridgeBody(json, opts = {}) {
   if (!json || typeof json !== "object" || Array.isArray(json)) return null
   const defs = (Array.isArray(json.tools) ? json.tools : []).map(toolDef).filter(Boolean)
   if (!defs.length) return null
@@ -404,11 +433,13 @@ export function buildBridgeBody(json) {
   // ⚠ 先剥掉历史里残留的协议再摊平：0.20.x 时代注入在 user 里的那份会跟着工具结果
   //   回到历史，不剥就会逐轮累积（第 N 轮 N 份），几轮后模型开始复述协议本身。
   out.messages = flattenToolHistory(stripBridgePrompts(out.messages), json.tools)
-  const bridgePrompt = toolBridgePrompt(json.tools)
-  if (json.instructions !== undefined || typeof json.system === "string" || Array.isArray(json.system)) {
-    injectBridgePrompt(out.messages, bridgePrompt)
-  } else {
-    injectBridgeSystemPrompt(out.messages, bridgePrompt)
+  if (!opts.suppressToolCalls) {
+    const bridgePrompt = toolBridgePrompt(json.tools)
+    if (json.instructions !== undefined || typeof json.system === "string" || Array.isArray(json.system)) {
+      injectBridgePrompt(out.messages, bridgePrompt)
+    } else {
+      injectBridgeSystemPrompt(out.messages, bridgePrompt)
+    }
   }
   return out
 }
@@ -1115,9 +1146,31 @@ function extractUnclosedToolCalls(src, calls, tools) {
 }
 
 /**
+ * 工具名白名单：只保留本轮 tools 声明里存在的名字。
+ *
+ * 桥接层是唯一把「模型文本」变成「可执行调用」的地方，因此也是防幻觉的最后一道——
+ * 模型可能输出客户端从没声明过的工具名（上下文里残留的旧工具、拼错、别人的工具、
+ * 或历史泄漏文本被模仿）。这类调用交回客户端只会变成一个它无法执行的 tool_call，
+ * 对 Agent 宿主是明确的错误状态；丢掉则退化为普通文本，宿主能自行决定重问。
+ *
+ * tools 未传 / 为空时不过滤（清洗历史等场景拿不到本轮工具表）。
+ */
+function filterKnownToolNames(calls, tools) {
+  if (!calls.length) return calls
+  if (!Array.isArray(tools) || tools.length === 0) return calls
+  const names = new Set()
+  for (const t of tools) {
+    const d = toolDef(t)
+    if (d) names.add(d.name)
+  }
+  if (names.size === 0) return calls
+  return calls.filter((c) => names.has(c.name))
+}
+
+/**
  * 从模型正文解析 <tool_call> 块（兼容未闭合块 / DeepSeek 原生 DSML 标记）。
  * 返回 { calls: [{name, arguments}], rest }——rest 是去掉块后的正文。
- * tools 可选：仅供 DSML 参数值按 schema 做类型还原。
+ * tools 可选：既用于 DSML 参数值按 schema 做类型还原，也用于工具名白名单过滤。
  */
 export function parseBridgedToolCalls(text, tools) {
   const src = typeof text === "string" ? text : ""
@@ -1133,7 +1186,7 @@ export function parseBridgedToolCalls(text, tools) {
   }
   // 孤立闭合标签（未配对的 </tool_call> 及小写变体）从正文剥掉
   rest = stripOrphanCloseTags(rest)
-  return { calls, rest: rest.replace(/\n{3,}/g, "\n\n").trim() }
+  return { calls: filterKnownToolNames(calls, tools), rest: rest.replace(/\n{3,}/g, "\n\n").trim() }
 }
 
 /**
@@ -1180,15 +1233,38 @@ export function sanitizeLeakedHistory(messages, tools) {
   return changed
 }
 
-/** 把非流式 chat.completion JSON 里的 <tool_call> 块还原成标准 tool_calls（就地改） */
-export function applyBridgeCalls(json) {
-  if (!json || typeof json !== "object" || !Array.isArray(json.choices)) return 0
+/**
+ * 把非流式 chat.completion JSON 里的 <tool_call> 块还原成标准 tool_calls（就地改）。
+ *
+ * opts.dropCalls：客户端本轮禁止调工具（tool_choice:"none"）。此时仍要把块从正文里
+ * **剥掉**（协议文本泄漏进历史会被模型模仿），但**不生成任何 tool_calls**、finish_reason
+ * 保持原样——不能把客户端的「不许调」改写成「调了」。
+ *
+ * @returns {{ calls:number, changed:boolean }} calls = 还原出的调用数（dropCalls 时恒为 0）；
+ *   changed = 这份 JSON 有没有被就地改动（调用被还原、或泄漏标记被剥掉）
+ */
+export function applyBridgeCalls(json, opts = {}) {
+  if (!json || typeof json !== "object" || !Array.isArray(json.choices)) return { calls: 0, changed: false }
   let count = 0
+  let changed = false
   for (const choice of json.choices) {
     const msg = choice?.message
     if (!msg || typeof msg !== "object" || typeof msg.content !== "string") continue
-    const { calls, rest } = parseBridgedToolCalls(msg.content)
-    if (!calls.length) continue
+    // 传 tools：误解析出的未知工具名要被白名单挡掉（见 filterKnownToolNames）
+    const { calls, rest } = parseBridgedToolCalls(msg.content, opts.tools)
+    if (!calls.length) {
+      // 没有可还原的调用：dropCalls 场景下仍要把泄漏的标记残片剥掉，避免进历史被模仿
+      if (opts.dropCalls && rest !== msg.content) {
+        msg.content = rest || null
+        changed = true
+      }
+      continue
+    }
+    if (opts.dropCalls) {
+      msg.content = rest || null
+      changed = true
+      continue
+    }
     msg.tool_calls = calls.map((c, index) => ({
       id: `call_${String(index + 1).padStart(24, "0")}`,
       type: "function",
@@ -1197,8 +1273,9 @@ export function applyBridgeCalls(json) {
     msg.content = rest || null
     choice.finish_reason = "tool_calls"
     count += calls.length
+    changed = true
   }
-  return count
+  return { calls: count, changed }
 }
 
 /**
