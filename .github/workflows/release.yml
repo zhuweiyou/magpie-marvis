@@ -79,9 +79,11 @@ jobs:
         run: |
           set -euo pipefail
           node -e "const fs=require('fs');const p='package.json';const j=JSON.parse(fs.readFileSync(p,'utf8'));j.version=process.env.SEMVER;fs.writeFileSync(p,JSON.stringify(j,null,2)+'\n')"
+          # package-lock.json 里两处版本（根 packages."" 与 packages."" 内嵌 packages[""].version 不存在时的自引用）同步更新
+          npm install --package-lock-only --ignore-scripts
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add package.json
+          git add package.json package-lock.json
           # package.json 已是目标版本（本地先提交过）时 nothing to commit 是正常路径，跳过空提交
           if git diff --cached --quiet; then
             echo "package.json 已是 ${SEMVER}，跳过版本提交"
