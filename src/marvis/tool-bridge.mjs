@@ -534,6 +534,7 @@ function escapeStrayQuotes(src) {
     }
     if (ch === '"') {
       let j = i + 1
+      while (j < src.length && /\s/.test(src[j])) j += 1
       const next = src[j]
       const top = stack[stack.length - 1]
       let closes = false
@@ -649,7 +650,9 @@ function parseJsonNormalized(text) {
  * 在 arguments 闭合与顶层下一个键之间多吐了 `}]}]`。
  *
  * 仅在以下两种情况跳过闭合符，避免误合并并排对象或破坏合法结构：
- * 1. 栈空，或当前闭合符与栈顶类型不匹配（例如栈顶是 `{` 却遇到 `]`）。
+ * 2. 弹出当前 `}` 后栈变空（根对象闭合），但跳过空白与后续连续闭合符后紧跟顶层键 `,"key":`
+ *    （注：`{"a":1},"b":2}` 这类本身非法的输入会据此合并为 `{"a":1,"b":2}`，属可接受取舍；
+ *    `{...},{...}` 逗号后为 `{` 不会被合并）。
  * 2. 弹出当前 `}` 后栈变空（根对象闭合），但跳过空白与后续连续闭合符后紧跟顶层键 `,"key":`。
  */
 function stripExtraClosers(src) {

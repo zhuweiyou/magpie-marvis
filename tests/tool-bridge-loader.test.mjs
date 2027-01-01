@@ -1636,7 +1636,6 @@ test("流式：DSML invoke 块跨片时不丢 parameter（任意分片步长）"
     assert.equal(out.trim(), "先跑个命令。", `step=${step}`)
   }
 })
-=======
 test("parseBridgedToolCalls & 流式：JSON 内多吐闭合括号（}}]}],\"name\"，脱敏实拍）还原且不误伤字符串内括号与并排对象", async () => {
   const { parseBridgedToolCalls, createMidTextExtractor } = await import("../src/marvis/tool-bridge.mjs")
   const realShot = `<tool_call>{"arguments":{"command":"cd C:/demo/worktrees && git checkout --theirs package.json 2>/dev/null; grep '"version"' package.json | head -1; grep -c '<<<<<<<' package.json","description":"取 main 版本解决冲突","run_in_background":false}}]}],"name":"Bash"}</tool_call>`
@@ -1675,6 +1674,21 @@ test("parseBridgedToolCalls & 流式：JSON 内多吐闭合括号（}}]}],\"name
   assert.equal(rPy.calls[0].arguments.old_string, 'x = int(item["fontSize"]) if item.get("position") else None')
   assert.equal(rPy.calls[0].arguments.new_string, 'x = item["fontSize"]')
   assert.equal(rPy.rest, "")
+
+  // 引号后紧跟空白 / 换行格式化时，空白跳过不得退化（含带空格的实拍末尾 `"Bash" }`）
+  const wsCases = [
+    [`<tool_call>{"name": "Bash", "arguments": {"command": "echo "hi" a" }}</tool_call>`, 'echo "hi" a'],
+    [`<tool_call>{"name" : "Bash", "arguments" : {"command" : "echo "hi" a"}}</tool_call>`, 'echo "hi" a'],
+    [`<tool_call>{\n  "name": "Bash",\n  "arguments": {\n    "command": "echo "hi" a"\n  }\n}</tool_call>`, 'echo "hi" a'],
+    [`<tool_call>{"arguments":{"command":"echo "hi" a","run_in_background":false}}]}],"name":"Bash" }</tool_call>`, 'echo "hi" a'],
+  ]
+  for (const [raw, expectedCmd] of wsCases) {
+    const r = parseBridgedToolCalls(raw)
+    assert.equal(r.calls.length, 1, raw)
+    assert.equal(r.calls[0].name, "Bash", raw)
+    assert.equal(r.calls[0].arguments.command, expectedCmd, raw)
+    assert.equal(r.rest, "", raw)
+  }
 
   // 反向：并排两个对象不得被误合并成一个调用
   const adjacent = `<tool_call>{"name":"A","arguments":{}},{"name":"B","arguments":{}}</tool_call>`
