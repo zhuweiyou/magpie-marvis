@@ -612,3 +612,123 @@ test("流中途嗅探：经典原生格式中途出现也还原", async () => {
   assert.deepEqual(calls[0].arguments, { command: "ls" })
   assert.equal(out, "好的。完。")
 })
+
+// ===== 2027-01-01 第二批实拍泄漏形状（已脱敏：路径 / 命令 / 描述换成演示值，结构原样）=====
+
+// 形状 A（514f4fd3 line37 实拍）：属性式 <tool_call name="X" attr="v"></tool_call>，
+// 无 JSON 载荷，参数全在属性里。修复前整块透成正文。
+const ATTR_SHAPE = '<tool_call name="Read" file_path="/tmp/demo/main.mjs"></tool_call>'
+
+// 形状 B（6c20107b line35 实拍）：JSON 在第一个 DSML parameter 闭合标记前结束，
+// 后面跟着第二个 parameter（携带另一个参数的值）+ invoke / calls 闭合标记。
+// 修复前第二个 parameter 的值透成正文。
+const MIXED_SHAPE = [
+  '<tool_call>{"name":"Bash","arguments":{"command":"git diff --stat main..demo"}}</｜｜DSML｜｜ parameter>',
+  '<｜｜DSML｜｜ parameter name="description" string="true">对比分支改动范围</｜｜DSML｜｜ parameter>',
+  "</｜｜DSML｜｜ invoke>",
+  "</｜｜DSML｜｜ calls>",
+].join("\n")
+
+test("parseBridgedToolCalls：属性式 <tool_call name=\"X\" attr=\"v\">（脱敏实拍）", async () => {
+  const { parseBridgedToolCalls } = await import("../src/marvis/tool-bridge.mjs")
+  const { calls, rest } = parseBridgedToolCalls(ATTR_SHAPE)
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].name, "Read")
+  assert.deepEqual(calls[0].arguments, { file_path: "/tmp/demo/main.mjs" })
+  assert.equal(rest, "")
+})
+
+test("parseBridgedToolCalls：双层壳 arguments.arguments 拆开（脱敏实拍）", async () => {
+  const { parseBridgedToolCalls } = await import("../src/marvis/tool-bridge.mjs")
+  // 实拍（514f4fd3 line77）：宿主收到 {"arguments":"{\"command\":…}"}，
+  // 报 command missing + unexpected parameter arguments
+  const raw = '<tool_call>{"name":"Bash","arguments":{"arguments":"{\\"command\\":\\"ls /tmp/demo\\",\\"description\\":\\"列目录\\"}"}}</tool_call>'
+  const { calls } = parseBridgedToolCalls(raw)
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].name, "Bash")
+  assert.deepEqual(calls[0].arguments, { command: "ls /tmp/demo", description: "列目录" })
+})
+
+test("parseBridgedToolCalls：参数散落外壳顶层 + arguments 里（脱敏实拍）", async () => {
+  const { parseBridgedToolCalls } = await import("../src/marvis/tool-bridge.mjs")
+  // 实拍（752659b5 line466/486）：Write 报 file_path missing——
+  // file_path 与 name 平级、其余在 arguments（两种变体都要归并）
+  const v1 = '<tool_call>{"name":"Write","file_path":"/tmp/demo/a.py","arguments":{"content":"print(1)"}}</tool_call>'
+  const r1 = parseBridgedToolCalls(v1)
+  assert.deepEqual(r1.calls[0].arguments, { file_path: "/tmp/demo/a.py", content: "print(1)" })
+  const v2 = '<tool_call>{"name":"Write","file_path":"/tmp/demo/a.py","content":"print(1)"}</tool_call>'
+  const r2 = parseBridgedToolCalls(v2)
+  assert.deepEqual(r2.calls[0].arguments, { file_path: "/tmp/demo/a.py", content: "print(1)" })
+  // arguments 内的同名键优先（不被外壳覆盖）
+  const v3 = '<tool_call>{"name":"W","file_path":"/outer","arguments":{"file_path":"/inner"}}</tool_call>'
+  assert.equal(parseBridgedToolCalls(v3).calls[0].arguments.file_path, "/inner")
+})
+
+test("parseBridgedToolCalls：孤立 </tool_call>（脱敏实拍）从正文剥掉", async () => {
+  const { parseBridgedToolCalls } = await import("../src/marvis/tool-bridge.mjs")
+  // 实拍（752659b5 line517）：块已还原后模型补吐的重复闭合标签透成正文
+  const { calls, rest } = parseBridgedToolCalls("好的。\n</tool_call>")
+  assert.equal(calls.length, 0)
+  assert.ok(!rest.includes("</tool_call>"), rest)
+  assert.match(rest, /好的。/)
+})
+
+test("parseBridgedToolCalls：混合形状 JSON + 第二个 DSML parameter（脱敏实拍）", async () => {
+  const { parseBridgedToolCalls } = await import("../src/marvis/tool-bridge.mjs")
+  const { calls } = parseBridgedToolCalls(MIXED_SHAPE)
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].name, "Bash")
+  assert.deepEqual(calls[0].arguments, { command: "git diff --stat main..demo" })
+})
+
+test("流式：属性式块跨片还原（脱敏实拍）", async () => {
+  const { createMidTextExtractor } = await import("../src/marvis/tool-bridge.mjs")
+  for (const step of [1, 3, 5, 13]) {
+    const ex = createMidTextExtractor()
+    let out = ""
+    for (let i = 0; i < ATTR_SHAPE.length; i += step) out += ex.push(ATTR_SHAPE.slice(i, i + step))
+    out += ex.flush()
+    const { calls } = ex.take()
+    assert.equal(calls.length, 1, `step=${step}`)
+    assert.equal(calls[0].name, "Read", `step=${step}`)
+    assert.deepEqual(calls[0].arguments, { file_path: "/tmp/demo/main.mjs" }, `step=${step}`)
+    assert.equal(out, "", `step=${step} 正文不应残留块原文`)
+  }
+})
+
+test("流式：孤立 </tool_call> 跨片剥离，正文保留", async () => {
+  const { createMidTextExtractor } = await import("../src/marvis/tool-bridge.mjs")
+  for (const step of [1, 2, 4, 12]) {
+    const ex = createMidTextExtractor()
+    let out = ""
+    const stream = "好的。\n</tool_call>"
+    for (let i = 0; i < stream.length; i += step) out += ex.push(stream.slice(i, i + step))
+    out += ex.flush()
+    assert.ok(!out.includes("tool_call"), `step=${step} 不应残留闭合标签: ${JSON.stringify(out)}`)
+    assert.match(out, /好的。/, `step=${step}`)
+    assert.equal(ex.take().calls.length, 0)
+  }
+})
+
+test("流式：混合形状（脱敏实拍）中途还原，正文不残留 parameter 值", async () => {
+  const { createMidTextExtractor } = await import("../src/marvis/tool-bridge.mjs")
+  const ex = createMidTextExtractor()
+  let out = ""
+  for (let i = 0; i < MIXED_SHAPE.length; i += 7) out += ex.push(MIXED_SHAPE.slice(i, i + 7))
+  out += ex.flush()
+  const { calls } = ex.take()
+  assert.equal(calls.length, 1)
+  assert.deepEqual(calls[0].arguments, { command: "git diff --stat main..demo" })
+  assert.ok(!out.includes("对比分支"), `正文不应残留第二个 parameter 的值: ${JSON.stringify(out)}`)
+})
+
+test("流式：HTML 正文不被孤立闭合误伤", async () => {
+  const { createMidTextExtractor } = await import("../src/marvis/tool-bridge.mjs")
+  const ex = createMidTextExtractor()
+  let out = ""
+  const stream = "正文 <div>demo</div> 尾"
+  for (let i = 0; i < stream.length; i += 3) out += ex.push(stream.slice(i, i + 3))
+  out += ex.flush()
+  assert.equal(out, "正文 <div>demo</div> 尾")
+  assert.equal(ex.take().calls.length, 0)
+})
