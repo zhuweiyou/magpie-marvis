@@ -48,7 +48,7 @@ export function toolBridgePrompt(tools) {
   if (!defs.length) return ""
   const lines = [
     "【工具调用协议】",
-    "本次对话没有原生工具接口。需要调用工具时，请在回复的**最开头**输出 <tool_call> 块（之后不要再输出其他工具调用块）；系统会执行它，并把结果放到下一条用户消息里返回给你。",
+    "本次对话没有原生工具接口。需要调用工具时，请在回复的**最开头**输出 <tool_call> 块；系统会执行它，并把结果放到下一条用户消息里返回给你。",
     "可用工具（名称 / 说明 / 参数 JSON Schema）：",
   ]
   for (const d of defs) {
@@ -61,7 +61,7 @@ export function toolBridgePrompt(tools) {
     lines.push(`### ${d.name}\n${d.description}\nparameters: ${schema}`)
   }
   lines.push(
-    "调用格式（只输出一个块）：",
+    "调用格式（每个工具调用一个块，需要多个就连续输出多个）：",
     '<tool_call>{"name": "工具名", "arguments": {参数对象}}</tool_call>',
     "要求：name 必须是上面列出的工具名；arguments 必须是符合对应 parameters 的 JSON 对象；arguments 字符串值里的换行 / 引号 / 反斜杠必须转义成 \\n / \\\" / \\\\（整个块必须是合法 JSON，一行输出）；不需要调用工具时直接正常回答，不要输出 <tool_call>；不要自己编造工具结果。",
   )
@@ -301,4 +301,145 @@ export function looksLikeToolCallStart(text) {
   const head = String(text ?? "").replace(/^\s+/, "")
   if (!head) return true // 还没收到内容：继续缓冲
   return head[0] === "{" || head[0] === "<" || head.startsWith("```")
+}
+
+/** 流中途块嗅探的前缀长度：<tool_call> 共 11 字符；攒够才有可能判定 */
+const OPEN_TAG = "<tool_call>"
+const OPEN_TAG_RE = /<tool_call>/i
+const CLOSE_TAG_RE = /<\/tool_call>/i
+
+/**
+ * 流中途 <tool_call> 块提取器（状态机，逐段喂数据）。
+ *
+ * 背景（2027-01-01 实测翻车）：协议要求模型把块放回复**最开头**，但模型偶尔
+ * 先说一句话再调工具——开头判定（looksLikeToolCallStart）只看第一个字符，
+ * 一旦判成普通文本就零缓冲直通，中途出现的块被当正文透给客户端，工具调用丢失。
+ *
+ * 用法：正文片段按顺序喂 push()，它返回本次应当**作为正文发出**的部分。
+ * 块的内部内容被吞掉攒着；块完整后 take() 拿到解析结果；流尾 flush() 归还残料。
+ *
+ * 嗅探代价：普通正文里的 "<" 最多被扣留到下一字符到达（≤11 字符窗口），
+ * HTML / 比较符几乎无感。
+ *
+ * @returns {{
+ *   push(piece: string): string,   // 喂正文片段 → 返回可直接下发的正文（块内容不在其中）
+ *   inBlock(): boolean,            // 是否正在收集块内部
+ *   pending(): number,             // 嗅探窗口里扣留的字符数
+ *   count(): number,               // 已完整解析、待 take 的块数
+ *   hasResult(): boolean,          // 有待取的解析结果
+ *   take(): { calls: Array, rest: string }, // 取走全部块（rest 恒空串，正文已随 push 下发）
+ *   flush(): string,               // 流尾：把残料（半个块 / 窗口余料）当正文归还
+ * }}
+ */
+export function createMidTextExtractor() {
+  let window = "" // 嗅探窗口：攒着可能构成 <tool_call> 的字符
+  let inside = false // 正在收集块内部（<tool_call> 已确认，还没见到 </tool_call>）
+  let block = "" // 块内部攒的内容
+  /** @type {Array<{name:string, arguments:object}>} 已完整闭合的块，按出现顺序累积 */
+  const results = []
+
+  /** 闭合标签命中后的公共收尾：解析、累积、复位 */
+  const closeBlock = (before) => {
+    const call = parseBridgedToolCalls(`<tool_call>${block}</tool_call>`)
+    results.push(...call.calls)
+    block = ""
+    inside = false
+    window = ""
+    return before
+  }
+
+  const feed = (piece) => {
+    // 块内部：全部吞掉，见到闭合标签就解析
+    if (inside) {
+      block += piece
+      const close = block.search(CLOSE_TAG_RE)
+      if (close >= 0) {
+        const match = block.match(CLOSE_TAG_RE)[0]
+        const after = block.slice(close + match.length)
+        block = block.slice(0, close)
+        closeBlock()
+        // 闭合标签后面的余料继续走正常路径（可能是新的块开头）
+        return feed(after)
+      }
+      return ""
+    }
+
+    window += piece
+    // 窗口里出现完整开标签：进入块收集
+    const open = window.search(OPEN_TAG_RE)
+    if (open >= 0) {
+      const head = window.slice(0, open) // 开标签前的正文（原样发）
+      inside = true
+      block = window.slice(open + OPEN_TAG.length)
+      window = ""
+      // 块可能在本片段内就闭合了
+      const close = block.search(CLOSE_TAG_RE)
+      if (close >= 0) {
+        const match = block.match(CLOSE_TAG_RE)[0]
+        const after = block.slice(close + match.length)
+        block = block.slice(0, close)
+        closeBlock()
+        return head + feed(after)
+      }
+      return head
+    }
+
+    // 没出现开标签：窗口只保留「可能是开标签前缀」的尾巴，
+    // 其余都是确认的正文。
+    // ⚠ 从尾巴里**最后一个 '<'** 开始才可能构成开标签（前面的正文混在里面时
+    //   整段 startsWith 必然失败——2027-01-01 修复：此前 '完：<to' 被整段放行，
+    //   '<to' 丢了，块永远匹配不上，中途块全漏）。
+    const lt = window.lastIndexOf("<")
+    if (lt >= 0) {
+      const tail = window.slice(lt)
+      if (tail.length <= OPEN_TAG.length && OPEN_TAG.toLowerCase().startsWith(tail.toLowerCase())) {
+        const head = window.slice(0, lt)
+        window = tail
+        return head
+      }
+      // '<' 之后不构成开标签前缀：连同之前的都放行
+    }
+    const all = window
+    window = ""
+    return all
+  }
+
+  return {
+    push(piece) {
+      if (!piece) return ""
+      return feed(piece)
+    },
+    inBlock() {
+      return inside
+    },
+    pending() {
+      return window.length
+    },
+    /** 已完整闭合的块数 */
+    count() {
+      return results.length
+    },
+    /** 取走全部解析结果（并清空）；rest 恒空串——正文都已随 push 返回值下发 */
+    take() {
+      const calls = results.splice(0)
+      return { calls, rest: "" }
+    },
+    hasResult() {
+      return results.length > 0
+    },
+    flush() {
+      // 流尾：块没收完（模型输出被截断）或窗口余料——都当正文归还
+      const leftover = (inside ? `${OPEN_TAG}${block}` : "") + window
+      inside = false
+      block = ""
+      window = ""
+      // 残料里若还有完整块（理论上不会有——闭合即解析），一并尝试解析
+      if (leftover && OPEN_TAG_RE.test(leftover) && CLOSE_TAG_RE.test(leftover)) {
+        const parsed = parseBridgedToolCalls(leftover)
+        results.push(...parsed.calls)
+        return parsed.rest
+      }
+      return leftover
+    },
+  }
 }

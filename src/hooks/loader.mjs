@@ -21,6 +21,7 @@ import {
   parseBridgedToolCalls,
   applyBridgeCalls,
   looksLikeToolCallStart,
+  createMidTextExtractor,
 } from "../marvis/tool-bridge.mjs"
 import { unpackToolCallStream } from "../marvis/tool-unpack-stream.mjs"
 import { requestGate } from "../marvis/request-gate.mjs"
@@ -363,6 +364,10 @@ export function loaderHook(input, options = {}) {
          * 只有正文开头「疑似 <tool_call> / JSON」才缓冲，普通文本零缓冲直通。
          * finish 帧到达时解析缓冲内容：是工具调用 → 合成 tool_calls + finish_reason=tool_calls；
          * 不是 → 原样吐回正文 + 原 finish_reason。
+         *
+         * 直通后仍要防「中途块」：模型偶尔先说一句话再调工具（协议要求放最开头，
+         * 但模型不总遵守——2027-01-01 实测翻车）。decided 后由 createMidTextExtractor
+         * 继续嗅探，块被吞掉并还原成 tool_calls 帧，块前后的正文照常下发。
          */
         const bridgeStreamResponse = (res) => {
           const decoder = new TextDecoder()
@@ -370,9 +375,11 @@ export function loaderHook(input, options = {}) {
           let sseBuf = ""
           let textBuf = "" // 疑似工具调用的正文缓冲
           let decided = false // 是否已判定为普通文本（判定后零缓冲直通）
-          let collected = "" // 全量正文（普通文本直通时同步累积，供 finish 兜底）
           let finishSeen = null
           let meta = null
+          const mid = createMidTextExtractor() // 直通路径的中途块嗅探器
+          /** 已下发的 tool_calls 数（中途块还原用；决定 finish_reason 改写与否） */
+          let midCalls = 0
 
           const emitToolCalls = (controller) => {
             const { calls, rest } = parseBridgedToolCalls(textBuf)
@@ -433,7 +440,6 @@ export function loaderHook(input, options = {}) {
 
             const piece = typeof delta.content === "string" ? delta.content : ""
             if (piece) {
-              collected += piece
               if (!decided) {
                 textBuf += piece
                 // 还没看出开头：继续缓冲（前缀空白不算内容）
@@ -443,13 +449,56 @@ export function loaderHook(input, options = {}) {
                 if (looksLikeToolCallStart(textBuf)) {
                   return // 继续缓冲
                 }
-                // 判定为普通文本：把缓冲并进本帧直通，之后零缓冲
+                // 判定为普通文本：把缓冲交给中途嗅探器（它同样会拦截块），
+                // 之后零缓冲直通
                 decided = true
-                delta.content = textBuf
+                delta.content = mid.push(textBuf)
                 textBuf = ""
+              } else {
+                // 直通路径：继续喂中途嗅探器，块被吞掉、正文照发
+                delta.content = mid.push(piece)
+              }
+              // 嗅探器刚完整解析出块：把 tool_calls 帧插在本帧前面
+              if (mid.hasResult()) {
+                const { calls, rest } = mid.take()
+                if (calls.length > 0) {
+                  midCalls += calls.length
+                  const base = meta && typeof meta === "object" ? meta : { object: "chat.completion.chunk" }
+                  const tcPayload = {
+                    ...base,
+                    object: base.object || "chat.completion.chunk",
+                    choices: [{
+                      index: 0,
+                      delta: {
+                        tool_calls: calls.map((c, index) => ({
+                          index: midCalls - calls.length + index,
+                          id: `call_${String(midCalls - calls.length + index + 1).padStart(24, "0")}`,
+                          type: "function",
+                          function: { name: c.name, arguments: JSON.stringify(c.arguments ?? {}) },
+                        })),
+                      },
+                      finish_reason: null,
+                    }],
+                  }
+                  controller.enqueue(encoder.encode(`data: ${JSON.stringify(tcPayload)}\n\n`))
+                  // 块的 rest（块间正文）并进本帧
+                  delta.content = (delta.content ?? "") + rest
+                }
+              }
+              // 本帧正文可能被嗅探器扣留（疑似块前缀）——空了也别整帧吞：
+              // role / 其他 delta 字段还在。只有 content 变空串且无其他改动时照发。
+            }
+            if (finish !== null) {
+              finishSeen = finish
+              // 上游带 finish 时若已有中途块还原，finish_reason 要改成 tool_calls
+              //（客户端以 finish_reason 判断这轮是否执行工具）
+              if (midCalls > 0) {
+                const choices = (json.choices ?? []).map((c, i) =>
+                  i === 0 ? { ...c, finish_reason: "tool_calls" } : c,
+                )
+                json = { ...json, choices }
               }
             }
-            if (finish !== null) finishSeen = finish
             controller.enqueue(encoder.encode(`data: ${JSON.stringify(json)}\n\n`))
           }
 
@@ -477,7 +526,17 @@ export function loaderHook(input, options = {}) {
               if (!decided) {
                 emitToolCalls(controller)
               } else {
-                // 普通文本直通路径：finish 已随帧透出；补 [DONE]
+                // 普通文本直通路径：把嗅探器的残料（半个块 / 窗口余料）当正文补发，
+                // 避免截断流的尾巴被吞。finish 已随帧透出；补 [DONE]。
+                const leftover = mid.flush()
+                if (leftover) {
+                  const base = meta && typeof meta === "object" ? meta : { object: "chat.completion.chunk" }
+                  const payload = {
+                    ...base,
+                    choices: [{ index: 0, delta: { content: leftover }, finish_reason: null }],
+                  }
+                  controller.enqueue(encoder.encode(`data: ${JSON.stringify(payload)}\n\n`))
+                }
                 controller.enqueue(encoder.encode("data: [DONE]\n\n"))
               }
             },
