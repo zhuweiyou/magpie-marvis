@@ -12,7 +12,7 @@ import { macBusInfo, mintMacUskey } from "../src/fingerprint/mac-uskey.mjs"
 const ACCT = {
   openid: "00112233445566778899aabbccddeeff",
   accessToken: "mv_test_token",
-  guid: "e100d52c1868239a1ed8c26a5548859a",
+  guid: "0123456789abcdef0123456789abcdef",
   loginType: "1",
 }
 const QIMEI = "00112233445566778899aabbccddeeff0011"

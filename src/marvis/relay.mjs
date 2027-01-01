@@ -19,10 +19,10 @@
 //   云端落一条「消息发送失败了，再发一次试试？」(submission_failed)。补一次 device_report 就正常。
 // 踩坑 2：这些 /v3 接口的 `Ual-Access-Login-Type` 要用 **6**（账号自己的 QQ/微信 1/2 会 403
 //   request auth fail）——businessHeaders 的 acct.loginType 在这里强制覆盖成 6。
-// 踩坑 3：`Ual-Access-Guid` 必须用账号的 guid（e100…），不能用 qimei（会 403）。
+// 踩坑 3：`Ual-Access-Guid` 必须用账号的 guid，不能用 qimei（会 403）。
 //   `ext_meta.qimei36` 必须**每次现申请**（随机 mac → generateQimei 拿一枚新的）：
-//   - 旧的缓存 qimei（12-19 申请的 e86f…）→ ack 直接报「任务服务调用失败」；
-//   - 官方客户端那枚 a097… 也能用（客户端一直在用它，等于活跃）；
+//   - 旧的缓存 qimei（12-19 申请的）→ ack 直接报「任务服务调用失败」；
+//   - 官方客户端一直在用的那枚也能用（等于活跃）；
 //   - 同一会话每轮都换新 qimei 不影响 conversation_id 记忆（实测三轮 42/42 一致）。
 
 import { randomBytes, randomUUID } from "node:crypto";
