@@ -82,6 +82,11 @@ test("OpenAI chat：没有 system 时在 messages 最前面插入官方模板", 
   assert.equal(out.messages[1], body.messages[0])
 })
 
+test("官方前缀包含 Windows 环境身份补充段（2027-01-01 起上游要求，缺这段 403 4100406）", () => {
+  assert.ok(PREFIX.includes("## Windows 环境身份补充"))
+  assert.ok(PREFIX.length >= 3520)
+})
+
 test("已经是官方开头 / 空 system：原样返回", () => {
   const already = { messages: [{ role: "system", content: `${MARKER}\n内容` }, { role: "user", content: "hi" }] }
   assert.equal(prependOfficialSystem(already), already)
