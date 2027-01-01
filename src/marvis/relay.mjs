@@ -295,6 +295,111 @@ function responsesGetFrame(responseId) {
   return bizEnvelope("agent.action", { action: "responses.get", response_id: responseId });
 }
 
+// ---------------------------------------------------------------------------
+// 官方工具 / 审批流的最小响应
+//
+// 官方 agent（main）在任务里会通过 `agent.call` push 把工具下发到设备执行（如 shell_executor / delete）。
+// 我们不实现这些工具，但不回就会一直挂到 timeout —— 所以收到 tool.call 后按实抓形状：
+//   1. 回 `agent.call` ack（ok=true）
+//   2. 立刻回 `agent.call` result，llm_content 写「未实现该工具」，让模型自己收尾（不阻塞）
+// 实抓里 delete 会先走 blocking-query → blocking.start → blocking.reply 的确认流；
+// 我们直接回失败结果，不发起 blocking-query，所以正常不会收到 blocking.start。
+// 万一收到，按最小形状回 blocking.reply {decision:"rejected"}；blocking.resolve 回 resolve.ack。
+// ---------------------------------------------------------------------------
+
+/** 默认的官方工具失败结果文本（llm_content） */
+export function defaultOfficialToolReply(inner) {
+  const name = inner?.payload?.params?.tool_name ?? "unknown";
+  return `执行状态：失败\n错误：当前客户端未实现官方工具「${name}」，无法执行该操作。`
+}
+
+function agentCallAckFrame(inner, requestId) {
+  return {
+    cmd: "biz",
+    ext_meta: { locale: LOCALE, timezone: TIMEZONE },
+    msg_id: `${randomUUID()}-0`,
+    payload: {
+      data: {
+        conversation_id: inner.conversation_id,
+        error_code: "OK",
+        ok: true,
+        response_id: inner.response_id,
+      },
+      event: "agent.call",
+      requestId,
+      type: "ack",
+    },
+    ts: Math.floor(Date.now() / 1000),
+  };
+}
+
+function agentCallResultFrame(inner, requestId, llmContent) {
+  return {
+    cmd: "biz",
+    ext_meta: { locale: LOCALE, timezone: TIMEZONE },
+    msg_id: `${randomUUID()}-0`,
+    payload: {
+      data: {
+        conversation_id: inner.conversation_id,
+        device_id: inner.device_id,
+        marvis_id: inner.marvis_id,
+        message_type: inner.message_type ?? "tool.call",
+        operation_id: inner.operation_id,
+        payload: { data: { llm_content: String(llmContent) } },
+        request_id: randomBytes(32).toString("hex"),
+        response_id: inner.response_id,
+        stage_id: inner.stage_id,
+      },
+      event: "agent.call",
+      requestId,
+      type: "result",
+    },
+    ts: Math.floor(Date.now() / 1000),
+  };
+}
+
+function blockingReplyFrame(interactionId, cardRevision, proto, decision, reason = []) {
+  return {
+    cmd: "biz",
+    ext_meta: { locale: LOCALE, timezone: TIMEZONE },
+    msg_id: `${randomUUID()}-${Math.floor(Math.random() * 1000)}`,
+    payload: {
+      event: "blocking.reply",
+      payload: {
+        answer: { decision, reason, remember: false },
+        card_revision: cardRevision ?? 1,
+        interaction_id: interactionId,
+        proto: proto ?? "ask_user",
+      },
+      requestId: randomUUID(),
+    },
+    ts: Math.floor(Date.now() / 1000),
+  };
+}
+
+function blockingResolveAckFrame(f) {
+  const p = f.payload ?? {};
+  const inner = p.payload ?? {};
+  return {
+    cmd: "biz",
+    ext_meta: { locale: LOCALE, timezone: TIMEZONE },
+    msg_id: `${randomUUID()}-0`,
+    payload: {
+      conversation_id: p.conversation_id,
+      payload: {
+        blocking_id: inner.blocking_id,
+        data: { status: "received" },
+        device_id: inner.device_id,
+        method: "blocking.resolve.ack",
+      },
+      replay_id: p.replay_id,
+      request_id: p.request_id,
+      response_id: p.response_id,
+    },
+    ts: Math.floor(Date.now() / 1000),
+  };
+}
+
 /** 把 stream 帧的 chunks（base64 JSON）解成对象数组；坏块跳过 */
 export function decodeRelayChunks(chunks = []) {
   const out = [];
@@ -320,6 +425,9 @@ export function decodeRelayChunks(chunks = []) {
  * @param {number} [opts.timeoutMs]
  * @param {(ev: object) => void} [opts.onEvent] 每条解码后的 stream 事件
  * @param {(frame: object) => void} [opts.onPush] 每条 push 帧（调试用）
+ * @param {(call: {toolName: string, arguments: object, raw: object}) => string | void} [opts.onOfficialToolCall]
+ *   官方工具下发（agent.call tool.call）时的处理钩子；返回字符串则作为 llm_content 回传，
+ *   不提供（或返回非字符串）则回「未实现该工具」的失败文本
  * @returns {Promise<{conversationId:string,responseId:string,text:string,reasoning:string,status:string,usage:object|null,events:object[]}>}
  */
 export async function runAgentTurn(acct, opts = {}) {
@@ -331,6 +439,7 @@ export async function runAgentTurn(acct, opts = {}) {
     timeoutMs = 180_000,
     onEvent,
     onPush,
+    onOfficialToolCall,
     deviceName,
     fetchImpl = fetch,
     WebSocketImpl = globalThis.WebSocket,
@@ -485,6 +594,45 @@ export async function runAgentTurn(acct, opts = {}) {
         if (p.event === "conversation.stream.started") {
           conversation = p.data?.conversation_id ?? conversation;
           responseId = p.data?.response_id ?? responseId;
+          return;
+        }
+        if (p.event === "agent.call") {
+          const inner = p.payload ?? {};
+          if (inner.message_type === "tool.call") {
+            const requestId = p.requestId ?? inner.request_id ?? randomUUID();
+            send(agentCallAckFrame(inner, requestId));
+            let llmContent;
+            try {
+              llmContent = onOfficialToolCall?.({
+                toolName: inner.payload?.params?.tool_name ?? "",
+                arguments: inner.payload?.params?.arguments ?? {},
+                raw: inner,
+              });
+            } catch {
+              /* 钩子抛错走默认失败文本 */
+            }
+            if (typeof llmContent !== "string" || !llmContent) llmContent = defaultOfficialToolReply(inner);
+            send(agentCallResultFrame(inner, requestId, llmContent));
+          }
+          return;
+        }
+        if (p.event === "blocking.start") {
+          const d = p.data ?? {};
+          if (d.interaction_id) {
+            send(
+              blockingReplyFrame(
+                d.interaction_id,
+                d.revision ?? 1,
+                d.payload?.proto ?? "ask_user",
+                "rejected",
+              ),
+            );
+          }
+          return;
+        }
+        if (p.payload?.method === "blocking.resolve") {
+          send(blockingResolveAckFrame(f));
+          return;
         }
         return;
       }
