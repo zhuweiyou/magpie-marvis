@@ -1117,3 +1117,18 @@ test("parseBridgedToolCalls & 流式：<tool_call> JSON 中途切 DSML parameter
     assert.equal(out, "我查一下路径。\n", `step=${step}`)
   }
 })
+
+test("流式：JSON 字符串内同时含 } 与 </tool_call> 字面量时不提前截断", async () => {
+  const { createMidTextExtractor } = await import("../src/marvis/tool-bridge.mjs")
+  const raw = `<tool_call>{"name":"Bash","arguments":{"command":"echo '}' && echo '</tool_call>' && ls"}}</tool_call>`
+  for (const step of [1, 4, 9]) {
+    const ex = createMidTextExtractor()
+    let out = ""
+    for (let i = 0; i < raw.length; i += step) out += ex.push(raw.slice(i, i + step))
+    out += ex.flush()
+    const taken = ex.take().calls
+    assert.equal(taken.length, 1, `step=${step}`)
+    assert.equal(taken[0].arguments.command, "echo '}' && echo '</tool_call>' && ls", `step=${step}`)
+    assert.equal(out, "", `step=${step}`)
+  }
+})
