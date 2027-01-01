@@ -214,3 +214,53 @@ test("relayChatResponse：stream:true 返回 SSE", async () => {
   assert.ok(body.includes('"content":"你好呀"'))
   assert.ok(body.includes("data: [DONE]"))
 })
+
+test("relayChatResponse：stream:true 立即返回 role 帧，正文等 WS 完成后再到", async () => {
+  FakeWebSocket.instances = []
+  _resetRelayCaches()
+  const res = await relayChatResponse(
+    ACCT,
+    { model: "marvis/test", messages: [{ role: "user", content: "你好" }], stream: true },
+    { qimei36: QIMEI, fetchImpl: fakeFetch(), WebSocketImpl: FakeWebSocket, timeoutMs: 5000 },
+  )
+  assert.equal(res.status, 200)
+  const reader = res.body.getReader()
+  const dec = new TextDecoder()
+  const first = dec.decode((await reader.read()).value)
+  assert.match(first, /"role":"assistant"/)
+  assert.ok(!first.includes("你好呀"))
+
+  const ws = await waitForSocket()
+  reply(ws, "你好呀")
+  let rest = ""
+  for (;;) {
+    const { done, value } = await reader.read()
+    if (done) break
+    rest += dec.decode(value, { stream: true })
+  }
+  assert.ok(rest.includes('"content":"你好呀"'))
+  assert.ok(rest.includes("data: [DONE]"))
+})
+
+test("relayChatResponse：流已开始后 subscription.error → SSE error 帧 + [DONE]", async () => {
+  FakeWebSocket.instances = []
+  _resetRelayCaches()
+  const res = await relayChatResponse(
+    ACCT,
+    { model: "marvis/test", messages: [{ role: "user", content: "你好" }], stream: true },
+    { qimei36: QIMEI, fetchImpl: fakeFetch(), WebSocketImpl: FakeWebSocket, timeoutMs: 5000 },
+  )
+  const ws = await waitForSocket()
+  ws.onopen?.()
+  ws.emit({
+    cmd: "ack",
+    payload: { event: "agent.run", type: "ack", data: { ok: true, conversation_id: "conv_e", response_id: "resp_e" } },
+  })
+  ws.emit({
+    cmd: "stream",
+    chunks: [b64({ event: "subscription.error", data: { code: "RECOVERY_REQUIRED", reason: "OPERATION_REJECTED" } })],
+  })
+  const body = await res.text()
+  assert.ok(body.includes('"code":"relay_failed"'))
+  assert.ok(body.includes("data: [DONE]"))
+})

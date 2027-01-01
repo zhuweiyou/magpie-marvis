@@ -11,7 +11,8 @@
 //   系统提示也改不了（云端 agent 自带 system prompt）。
 //
 // 流式：云端 TEXT_MESSAGE_PROGRESS 只有 charCount 没有正文，全文在 TEXT_MESSAGE_END 才有
-// → 这里拿到全文后一次性按 SSE 帧吐出（不是逐 token）。
+// → 响应头和 role 帧立刻发出（不等整轮结束），正文拿到全文后整段 spit（不是逐 token）；
+//   loader 开了 stream_smooth 时会再走节拍层切成小片（假打字）。
 //
 // 开关：loader 里 MARVIS_WS_RELAY=1 时走本模块（见 src/hooks/loader.mjs）。
 
@@ -96,10 +97,12 @@ function sse(obj) {
 }
 
 /** 流式：SSE 文本（拿到全文后一次性吐出角色帧 + 正文/工具调用帧 + finish + [DONE]） */
-export function buildRelaySse({ id, created, model, text, tools, usage, includeUsage }) {
+export function buildRelaySse({ id, created, model, text, tools, usage, includeUsage, withRole = true }) {
   const base = { id, object: "chat.completion.chunk", created, model }
   const out = []
-  out.push(sse({ ...base, choices: [{ index: 0, delta: { role: "assistant" }, finish_reason: null }] }))
+  if (withRole) {
+    out.push(sse({ ...base, choices: [{ index: 0, delta: { role: "assistant" }, finish_reason: null }] }))
+  }
   const { calls, rest } = splitBridged(text, tools)
   if (calls.length) {
     out.push(
@@ -150,11 +153,102 @@ export async function relayChatResponse(creds, json, opts = {}) {
   }
 
   let qimei36 = opts.qimei36
+  const ensureQimei = async () => {
+    if (!qimei36) qimei36 = await (opts.qimeiProvider ?? freshQimei36)()
+    return qimei36
+  }
+
+  const model = String(json?.model ?? opts.model ?? "marvis")
+  const id = `chatcmpl-${randomUUID().replace(/-/g, "")}`
+  const created = Math.floor(Date.now() / 1000)
+  const tools = Array.isArray(json?.tools) ? json.tools : undefined
+  const includeUsage = Boolean(json?.stream_options?.include_usage)
+
+  if (json?.stream) {
+    // 流式：先立刻把响应头和 role 帧发出去（agent 轮次可能几十秒，别让客户端干等首字节），
+    // 正文等云端 END 整段到达后再发（协议 end-content-v1：PROGRESS 只有 charCount）。
+    let q
+    try {
+      q = await ensureQimei()
+    } catch (err) {
+      if (opts.signal?.aborted || err?.name === "AbortError") throw err
+      return errorResponse(502, "relay_failed", `WS relay 失败：${err?.message ?? err}`)
+    }
+    const encoder = new TextEncoder()
+    const stream = new ReadableStream({
+      start(controller) {
+        const push = (s) => {
+          try {
+            controller.enqueue(encoder.encode(s))
+          } catch {
+            /* 流已关 */
+          }
+        }
+        const close = () => {
+          try {
+            controller.close()
+          } catch {
+            /* 已关 */
+          }
+        }
+        push(
+          sse({
+            id,
+            object: "chat.completion.chunk",
+            created,
+            model,
+            choices: [{ index: 0, delta: { role: "assistant" }, finish_reason: null }],
+          }),
+        )
+        runAgentTurn(creds, {
+          qimei36: q,
+          message,
+          signal: opts.signal,
+          fetchImpl: opts.fetchImpl,
+          WebSocketImpl: opts.WebSocketImpl,
+          timeoutMs: opts.timeoutMs,
+        })
+          .then((result) => {
+            push(
+              buildRelaySse({
+                id,
+                created,
+                model,
+                text: String(result.text ?? ""),
+                tools,
+                usage: result.usage,
+                includeUsage,
+                withRole: false,
+              }),
+            )
+            close()
+          })
+          .catch((err) => {
+            if (opts.signal?.aborted || err?.name === "AbortError") {
+              close()
+              return
+            }
+            push(
+              sse({
+                error: { type: "upstream_error", code: "relay_failed", message: `WS relay 失败：${err?.message ?? err}` },
+              }),
+            )
+            push("data: [DONE]\n\n")
+            close()
+          })
+      },
+    })
+    return new Response(stream, {
+      status: 200,
+      headers: { "content-type": "text/event-stream; charset=utf-8", "cache-control": "no-cache" },
+    })
+  }
+
   let result
   try {
-    if (!qimei36) qimei36 = await (opts.qimeiProvider ?? freshQimei36)()
+    const q = await ensureQimei()
     result = await runAgentTurn(creds, {
-      qimei36,
+      qimei36: q,
       message,
       signal: opts.signal,
       fetchImpl: opts.fetchImpl,
@@ -166,21 +260,14 @@ export async function relayChatResponse(creds, json, opts = {}) {
     return errorResponse(502, "relay_failed", `WS relay 失败：${err?.message ?? err}`)
   }
 
-  const text = String(result.text ?? "")
-  const model = String(json?.model ?? opts.model ?? "marvis")
-  const id = `chatcmpl-${randomUUID().replace(/-/g, "")}`
-  const created = Math.floor(Date.now() / 1000)
-  const tools = Array.isArray(json?.tools) ? json.tools : undefined
-  const includeUsage = Boolean(json?.stream_options?.include_usage)
-
-  if (json?.stream) {
-    const body = buildRelaySse({ id, created, model, text, tools, usage: result.usage, includeUsage })
-    return new Response(body, {
-      status: 200,
-      headers: { "content-type": "text/event-stream; charset=utf-8", "cache-control": "no-cache" },
-    })
-  }
-  const completion = buildRelayChatCompletion({ id, created, model, text, tools, usage: result.usage })
+  const completion = buildRelayChatCompletion({
+    id,
+    created,
+    model,
+    text: String(result.text ?? ""),
+    tools,
+    usage: result.usage,
+  })
   return new Response(JSON.stringify(completion), {
     status: 200,
     headers: { "content-type": "application/json" },

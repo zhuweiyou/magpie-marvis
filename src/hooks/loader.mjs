@@ -617,8 +617,14 @@ export function loaderHook(input, options = {}) {
             requestJson = json
             // 实验：WS relay 分支（MARVIS_WS_RELAY=1）——chat/completions 改走云端 agent.run。
             // 放在参数归一之后、HTTP 专属处理（官方 system 前缀 / 桥接 body）之前。
+            // 正文只会在云端消息 END 时整段给出（协议 end-content-v1，PROGRESS 只有 charCount）：
+            // 开了「平滑流式」就复用节拍层把整段切成小片吐（假打字体验）。
             if (relayEnabled && wireShape === "chat") {
-              return await relayChatResponse(creds, json, { signal: init?.signal })
+              const relayRes = await relayChatResponse(creds, json, { signal: init?.signal })
+              if (streamSmooth && relayRes.body && /event-stream/i.test(relayRes.headers.get("content-type") ?? "")) {
+                return unpackToolCallStream(relayRes, { packed: false, smooth: true })
+              }
+              return relayRes
             }
             const canonical = canonicalModelId(json.model)
             if (canonical === IMAGE_SLOT) {
