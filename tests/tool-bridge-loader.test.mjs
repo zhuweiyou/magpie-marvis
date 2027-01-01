@@ -1471,3 +1471,118 @@ test("loader：Responses 形态 tool_choice:none——不注入协议、删 tool
   }, responsesBody, "https://example.test/v1/responses")
 })
 
+// ── issue #35：arguments 套壳（DSML / 属性式 / 多层）+ <tool invoke> 杂交标签 ──
+
+test("parseBridgedToolCalls：DSML parameter name=\"arguments\" 套壳拆开（issue #35）", async () => {
+  const { parseBridgedToolCalls } = await import("../src/marvis/tool-bridge.mjs")
+  const objectShell = '<｜DSML｜ invoke name="pwsh"><｜DSML｜ parameter name="arguments" string="false">{"command":"ls","description":"list"}</｜DSML｜ parameter></｜DSML｜ invoke>'
+  const stringShell = '<｜DSML｜ invoke name="pwsh"><｜DSML｜ parameter name="arguments" string="true">{"command":"ls","description":"list"}</｜DSML｜ parameter></｜DSML｜ invoke>'
+  for (const raw of [objectShell, stringShell]) {
+    const { calls, rest } = parseBridgedToolCalls(raw)
+    assert.equal(calls.length, 1)
+    assert.equal(calls[0].name, "pwsh")
+    assert.deepEqual(calls[0].arguments, { command: "ls", description: "list" })
+    assert.equal(rest, "")
+  }
+})
+
+test("parseBridgedToolCalls：属性式与 JSON 多层 arguments 套壳循环拆开（issue #35）", async () => {
+  const { parseBridgedToolCalls } = await import("../src/marvis/tool-bridge.mjs")
+  const attr = '<tool_call name="pwsh" arguments=\'{"arguments":{"command":"ls","description":"list"}}\'></tool_call>'
+  const json3 = '<tool_call>{"name":"pwsh","arguments":{"arguments":{"arguments":{"command":"ls","description":"list"}}}}</tool_call>'
+  for (const raw of [attr, json3]) {
+    const { calls } = parseBridgedToolCalls(raw)
+    assert.equal(calls.length, 1)
+    assert.equal(calls[0].name, "pwsh")
+    assert.deepEqual(calls[0].arguments, { command: "ls", description: "list" }, raw)
+  }
+})
+
+test("parseBridgedToolCalls：schema 里真实声明的 arguments 参数不拆（issue #35 防误伤）", async () => {
+  const { parseBridgedToolCalls } = await import("../src/marvis/tool-bridge.mjs")
+  const tools = [{
+    type: "function",
+    function: {
+      name: "invoke_mcp_tool",
+      parameters: {
+        type: "object",
+        properties: { tool_name: { type: "string" }, arguments: { type: "object" } },
+        required: ["tool_name", "arguments"],
+      },
+    },
+  }]
+  const raw = '<tool_call>{"name":"invoke_mcp_tool","arguments":{"tool_name":"read","arguments":{"path":"/tmp/demo/a.txt"}}}</tool_call>'
+  const { calls } = parseBridgedToolCalls(raw, tools)
+  assert.equal(calls.length, 1)
+  assert.deepEqual(calls[0].arguments, { tool_name: "read", arguments: { path: "/tmp/demo/a.txt" } })
+})
+
+test("parseBridgedToolCalls：半拆多键形态（arguments + 其它参数）按 schema 也拆壳（issue #35）", async () => {
+  const { parseBridgedToolCalls } = await import("../src/marvis/tool-bridge.mjs")
+  const tools = [{
+    type: "function",
+    function: { name: "pwsh", parameters: { type: "object", properties: { command: { type: "string" }, description: { type: "string" } } } },
+  }]
+  const raw = '<｜DSML｜ invoke name="pwsh"><｜DSML｜ parameter name="arguments" string="false">{"command":"ls"}</｜DSML｜ parameter><｜DSML｜ parameter name="description" string="true">list</｜DSML｜ parameter></｜DSML｜ invoke>'
+  const { calls } = parseBridgedToolCalls(raw, tools)
+  assert.deepEqual(calls[0].arguments, { command: "ls", description: "list" })
+})
+
+test("parseBridgedToolCalls & 流式：<tool invoke ...> 杂交标签按属性式还原（issue #35）", async () => {
+  const { parseBridgedToolCalls, createMidTextExtractor } = await import("../src/marvis/tool-bridge.mjs")
+  const raw = '<tool invoke name="grep" arguments="{}">'
+  const { calls, rest } = parseBridgedToolCalls(raw)
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].name, "grep")
+  assert.deepEqual(calls[0].arguments, {})
+  assert.equal(rest, "")
+  // 配对闭合标签形态
+  const closed = '<tool invoke name="grep" arguments=\'{"pattern":"demo"}\'></tool invoke>'
+  assert.deepEqual(parseBridgedToolCalls(closed).calls[0], { name: "grep", arguments: { pattern: "demo" } })
+  // 流式：任意分片步长都还原，且正文不残留标签
+  const stream = `我先搜一下。\n${raw}尾巴`
+  for (const step of [1, 2, 3, 5, 7, 11]) {
+    const ex = createMidTextExtractor()
+    let out = ""
+    for (let i = 0; i < stream.length; i += step) out += ex.push(stream.slice(i, i + step))
+    out += ex.flush()
+    const taken = ex.take().calls
+    assert.equal(taken.length, 1, `step=${step}`)
+    assert.equal(taken[0].name, "grep", `step=${step}`)
+    assert.equal(out, "我先搜一下。\n尾巴", `step=${step}`)
+  }
+})
+
+test("parseBridgedToolCalls：hybrid / classic 路径的 arguments 套壳也拆（issue #35）", async () => {
+  const { parseBridgedToolCalls } = await import("../src/marvis/tool-bridge.mjs")
+  const hybrid = '<tool_call>{"name":"pwsh"</｜DSML｜ parameter><｜DSML｜ parameter name="arguments" string="true">{"arguments":{"command":"ls","description":"list"}}</｜DSML｜ parameter></｜DSML｜ invoke>'
+  const classic = '<｜tool▁call▁begin｜>function«pwsh»arguments«{"arguments":{"command":"ls","description":"list"}}»<｜tool▁call▁end｜>'
+  for (const raw of [hybrid, classic]) {
+    assert.deepEqual(parseBridgedToolCalls(raw).calls[0], { name: "pwsh", arguments: { command: "ls", description: "list" } }, raw)
+  }
+})
+
+test("流式：DSML invoke 块跨片时不丢 parameter（任意分片步长）", async () => {
+  const { createMidTextExtractor } = await import("../src/marvis/tool-bridge.mjs")
+  const D = "｜▁DSML▁｜"
+  const native = [
+    `<${D} calls>`,
+    `<${D} invoke name="Bash">`,
+    `<${D} parameter name="command" string="true">echo hi</${D} parameter>`,
+    `</${D} invoke>`,
+    `</${D} calls>`,
+  ].join("\n")
+  const full = `先跑个命令。\n${native}`
+  for (let step = 1; step <= 30; step += 1) {
+    const ex = createMidTextExtractor()
+    let out = ""
+    for (let i = 0; i < full.length; i += step) out += ex.push(full.slice(i, i + step))
+    out += ex.flush()
+    const { calls } = ex.take()
+    assert.equal(calls.length, 1, `step=${step}`)
+    assert.equal(calls[0].name, "Bash", `step=${step}`)
+    assert.deepEqual(calls[0].arguments, { command: "echo hi" }, `step=${step}`)
+    assert.equal(out.trim(), "先跑个命令。", `step=${step}`)
+  }
+})
+

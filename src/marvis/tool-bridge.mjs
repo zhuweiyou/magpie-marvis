@@ -17,21 +17,26 @@
 // 非流式请求照常聚合后解析。
 
 /** 开标签名匹配：标准 <tool_call>（大小写不敏感）或小写带下划线抖动变体（如 <tool_oll_call>），
+ *  以及杂交变体 <tool invoke ...>（<tool_call> 与 DSML invoke 混写，issue #35）；
  *  不匹配 <ToolCall>（无下划线）、<tool_calls>（复数）或 <task_call> */
-const TOOL_OPEN_HEAD_SRC = "<(?:[tT][oO][oO][lL]_[cC][aA][lL][lL]|tool_[a-z_]{1,10}_call)(?=[\\s>])"
+const TOOL_OPEN_HEAD_SRC = "<(?:[tT][oO][oO][lL]_[cC][aA][lL][lL]|tool_[a-z_]{1,10}_call|[tT][oO][oO][lL]\\s+[iI][nN][vV][oO][kK][eE])(?=[\\s>])"
 const TOOL_OPEN_ONE_RE = new RegExp(TOOL_OPEN_HEAD_SRC)
 const TOOL_OPEN_AT_START_RE = new RegExp(`^${TOOL_OPEN_HEAD_SRC}`)
-const TOOL_OPEN_PREFIX_RE = /^<(?:[tT](?:[oO](?:[oO](?:[lL](?:_(?:[cC](?:[aA](?:[lL][lL]?)?)?)?|[a-z_]*)?)?)?)?)?$/
+/** 开标签前缀（还没扫到收尾 '>'）：原 <tool_call> 抖动变体 + 杂交 <tool invoke 前缀 */
+const TOOL_OPEN_PREFIX_RE = /^<(?:[tT](?:[oO](?:[oO](?:[lL](?:(?:_(?:[cC](?:[aA](?:[lL][lL]?)?)?)?|[a-z_]*)?|\s+(?:[iI](?:[nN](?:[vV](?:[oO](?:[kK](?:[eE])?)?)?)?)?)?)?)?)?)?)?$/
 
-/** 块闭合标签（仅在已打开的工具块内识别）：标准 </tool_call> 及小写协议闭合变体 */
-const TOOL_BLOCK_CLOSE_BODY = "(?:[tT][oO][oO][lL]_[cC][aA][lL][lL]|tool[a-z\\s_-]{1,12}calls?|task_call|call_call)"
+/** 块闭合标签（仅在已打开的工具块内识别）：标准 </tool_call>、小写协议闭合变体及 </tool invoke> */
+const TOOL_BLOCK_CLOSE_BODY = "(?:[tT][oO][oO][lL]_[cC][aA][lL][lL]|tool[a-z\\s_-]{1,12}calls?|[tT][oO][oO][lL]\\s+[iI][nN][vV][oO][kK][eE]|task_call|call_call)"
 const TOOL_CLOSE_AT_START_RE = new RegExp(`^<\\/${TOOL_BLOCK_CLOSE_BODY}\\s*>`)
 const TOOL_CLOSE_TRAILING_RE = new RegExp(`\\s*<\\/${TOOL_BLOCK_CLOSE_BODY}\\s*>\\s*$`)
 
 /** 孤立闭合标签候选：标准 </tool_call> 及小写协议变体（不含裸 </call>/</calls>/</_call>，且配对出现时不剥） */
-const ORPHAN_CLOSE_TAG_SRC = "<\\/([tT][oO][oO][lL]_[cC][aA][lL][lL]|tool[a-z\\s_-]{1,12}calls?|task_call|task_progress|call_call)\\s*>"
+const ORPHAN_CLOSE_TAG_SRC = "<\\/([tT][oO][oO][lL]_[cC][aA][lL][lL]|tool[a-z\\s_-]{1,12}calls?|[tT][oO][oO][lL]\\s+[iI][nN][vV][oO][kK][eE]|task_call|task_progress|call_call)\\s*>"
 const ORPHAN_CLOSE_TAG_RE = new RegExp(`${ORPHAN_CLOSE_TAG_SRC}(\\s*)`, "g")
 const ORPHAN_CLOSE_ONE_RE = new RegExp(ORPHAN_CLOSE_TAG_SRC)
+
+/** 属性式开标签头（参数全写在开标签属性里）：标准 <tool_call …> 或杂交 <tool invoke …> */
+const ATTR_TOOL_HEAD_RE = /^<(?:tool_call|tool\s+invoke)(?=[\s>])/i
 
 /** 属性名命中这些键时，属性值按裸 JSON 处理（模型常把参数 JSON 塞进属性且不转义引号） */
 const ARG_ATTR_KEYS = new Set(["arguments", "args", "input", "parameters"])
@@ -671,6 +676,54 @@ function parseJsonLoose(text) {
   return null
 }
 
+/** 拆壳深度上限：防病态嵌套（每层都是单键 arguments）拖死循环 */
+const ARG_SHELL_MAX_DEPTH = 4
+
+/**
+ * 拆「参数对象被再包一层 {arguments: ...}」的壳（issue #35）。
+ *
+ * 模型多步工具调用时会额外套一层：`{"arguments":{"command":"ls"}}`（对象套娃）
+ * 或 `{"arguments":"{\"command\":\"ls\"}"}`（字符串套娃）。下游客户端报
+ * missing required property 后，模型以为漏参并反复重试（长会话滚成几十次 INVALID_ARGS）。
+ *
+ * 仅当键命中的是 ARG_ATTR_KEYS 里的壳键、且不是目标工具 schema 里真实声明的参数时才拆；
+ * 内层能解析成对象才生效（字符串先按 parseJsonLoose 解）。拆出的内层参数优先，
+ * 外层其余键补缺——与 parseCallPayload「外壳键补缺」同一口径。
+ *
+ * @param {object} args 原始参数对象
+ * @param {((k: string) => boolean) | null} schemaHasParam 目标工具是否声明了同名参数；
+ *   null = 拿不到 schema（未传本轮 tools），此形态只在 args 只有一个键时才拆，避免误拆混合参数
+ * @returns {object} 拆壳后的参数对象（拆不动时原样返回）
+ */
+function unwrapArgumentsShell(args, schemaHasParam) {
+  let cur = args
+  for (let depth = 0; depth < ARG_SHELL_MAX_DEPTH; depth += 1) {
+    if (!cur || typeof cur !== "object" || Array.isArray(cur)) break
+    const keys = Object.keys(cur)
+    if (!keys.length) break
+    let next = null
+    for (const k of keys) {
+      if (!ARG_ATTR_KEYS.has(k)) continue
+      // 有 schema：只拆 schema 没声明的壳键（多键混合的半拆形态也能拆）；
+      // 无 schema：只敢拆单键，避免把合法的混合参数误拆。
+      if (schemaHasParam ? schemaHasParam(k) : keys.length !== 1) continue
+      const raw = cur[k]
+      const inner = typeof raw === "string" ? parseJsonLoose(raw) : raw
+      if (!inner || typeof inner !== "object" || Array.isArray(inner)) continue
+      const merged = { ...inner }
+      for (const [kk, vv] of Object.entries(cur)) {
+        if (kk === k || kk in merged) continue
+        merged[kk] = vv
+      }
+      next = merged
+      break
+    }
+    if (!next) break
+    cur = next
+  }
+  return cur
+}
+
 /** 外壳上不算参数的保留键（工具名 / 包装键） */
 const SHELL_KEYS = new Set(["name", "tool_name", "tool", "function", "arguments", "args", "parameters", "input"])
 
@@ -688,13 +741,8 @@ function parseCallPayload(inner) {
     args = parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {}
   }
   if (!args || typeof args !== "object" || Array.isArray(args)) args = {}
-  // 双层壳：arguments 里唯一的键又是 arguments —— 模型把参数对象又包了一层
-  // （2027-01-01 实拍：宿主收到 {"arguments":"{\"command\":…}"}，报
-  //   command missing + unexpected parameter arguments）。
-  if (Object.keys(args).length === 1 && args.arguments !== undefined) {
-    const inner2 = typeof args.arguments === "string" ? parseJsonLoose(args.arguments) : args.arguments
-    if (inner2 && typeof inner2 === "object" && !Array.isArray(inner2)) args = inner2
-  }
+  // 双层壳 arguments.arguments 不在这里拆：统一放到 parseBridgedToolCalls 出口，
+  // 按 tools 的 schema 判断是不是真参数（覆盖 JSON / 属性式 / DSML / classic / hybrid 全部路径）。
   // 参数散落在外壳顶层（模型漏掉 arguments 包装、或一半在外一半在内）：
   // 2027-01-01 实拍：Write 报 file_path missing——file_path 与 name 平级写了，
   // 或 file_path 在外壳、其余在 arguments。arguments 内的优先，外壳键补缺。
@@ -739,6 +787,16 @@ function schemaTypeMap(tools) {
       }
     }
     map.set(d.name, types)
+  }
+  return map
+}
+
+/** 工具声明的参数名集合：工具名 → Set(参数名)。拆 arguments 壳前用来判断同名键是不是真参数 */
+function schemaParamNames(tools) {
+  const map = new Map()
+  for (const d of (Array.isArray(tools) ? tools : []).map(toolDef).filter(Boolean)) {
+    const props = d.parameters && typeof d.parameters === "object" ? d.parameters.properties : null
+    map.set(d.name, new Set(props && typeof props === "object" ? Object.keys(props) : []))
   }
   return map
 }
@@ -981,9 +1039,9 @@ function extractToolBlocks(src, calls) {
     if (!close) continue
     const bodyEnd = close.index
     const after = close.index + close.length
-    // 先按 JSON 载荷解析；解析不出且为标准 <tool_call …> 再看属性式（参数全在开标签属性里）
+    // 先按 JSON 载荷解析；解析不出且为标准 <tool_call …> / 杂交 <tool invoke …> 再看属性式（参数全在开标签属性里）
     let call = parseCallPayload(src.slice(bodyStart, bodyEnd))
-    if (!call && open.attrs.length > 0 && /^<tool_call(?=[\s>])/i.test(src.slice(lt, lt + 11))) {
+    if (!call && open.attrs.length > 0 && ATTR_TOOL_HEAD_RE.test(src.slice(lt))) {
       call = parseAttributeToolCall(src, lt)
     }
     if (!call) {
@@ -1117,7 +1175,18 @@ function extractUnclosedToolCalls(src, calls, tools) {
       p += fence[0].length
       while (p < src.length && /\s/.test(src[p])) p += 1
     }
-    if (src[p] !== "{") continue
+    if (src[p] !== "{") {
+      // 属性式孤立开标签（issue #35 实拍：<tool invoke name="grep" arguments="{}"> 整行漏进正文）：
+      // 参数全在开标签属性里，不需要 body / 闭合标签，开标签扫完即构成完整调用。
+      const attrCall = open.attrs.length > 0 ? parseAttributeToolCall(src, lt) : null
+      if (attrCall) {
+        out += src.slice(last, lt)
+        calls.push(attrCall)
+        last = after
+        openRe.lastIndex = last
+      }
+      continue
+    }
     const end = scanJsonObjectEnd(src, p)
     const truncated = end < 0
     let candidateSlice = truncated ? src.slice(p) : src.slice(p, end)
@@ -1133,6 +1202,13 @@ function extractUnclosedToolCalls(src, calls, tools) {
       if (hybrid) {
         call = hybrid.call
         consumedEnd = hybrid.end
+      }
+    }
+    if (!call && open.attrs.length > 0) {
+      const attrCall = parseAttributeToolCall(src, lt)
+      if (attrCall) {
+        call = attrCall
+        consumedEnd = after
       }
     }
     if (!call) continue
@@ -1170,7 +1246,8 @@ function filterKnownToolNames(calls, tools) {
 /**
  * 从模型正文解析 <tool_call> 块（兼容未闭合块 / DeepSeek 原生 DSML 标记）。
  * 返回 { calls: [{name, arguments}], rest }——rest 是去掉块后的正文。
- * tools 可选：既用于 DSML 参数值按 schema 做类型还原，也用于工具名白名单过滤。
+ * tools 可选：既用于 DSML 参数值按 schema 做类型还原，也用于工具名白名单过滤、
+ * 以及出口处拆 {arguments: ...} 壳时判断同名键是不是工具真实声明的参数。
  */
 export function parseBridgedToolCalls(text, tools) {
   const src = typeof text === "string" ? text : ""
@@ -1186,7 +1263,15 @@ export function parseBridgedToolCalls(text, tools) {
   }
   // 孤立闭合标签（未配对的 </tool_call> 及小写变体）从正文剥掉
   rest = stripOrphanCloseTags(rest)
-  const outCalls = filterKnownToolNames(calls, tools)
+  // 出口统一拆壳（issue #35）：JSON / 属性式 / DSML / classic / hybrid 全部路径都过这里。
+  // 出口是唯一能同时看到 calls 与 tools schema 的位置：schema 里真实声明了同名参数的
+  // （如打包工具 invoke_mcp_tool 的 arguments）不拆，其余壳键循环拆到真参数对象。
+  const paramNames = schemaParamNames(tools)
+  const outCalls = filterKnownToolNames(calls, tools).map((c) => {
+    const params = paramNames.get(c.name)
+    const args = unwrapArgumentsShell(c.arguments, params ? (k) => params.has(k) : null)
+    return args === c.arguments ? c : { ...c, arguments: args }
+  })
   // 没剥掉任何东西（rest === src）时原样返回正文：不做 trim / 空行压缩，
   // 否则 dropCalls 会把「没有工具块的普通文本」也改写一遍（无端 changed）。
   // ⚠ 确实剥掉了块时下面仍会 trim / 压空行：流式「中途块」路径的正文是分片直通的，
@@ -1534,11 +1619,16 @@ export function createMidTextExtractor(tools) {
         const prefix = window.slice(0, idx)
         recordSeenOpenTags(prefix)
         out += prefix
-        window = window.slice(idx + mark.length)
+        const afterMark = window.slice(idx + mark.length)
         if (DSML_INVOKE_OPEN_RE.test(mark)) {
+          // 进入块收集：同一片段里开标记之后的字符也必须并进 block。
+          // 此前只把 mark 放进 block、余下留在 window 里；inside 期间 window 不再被消费，
+          // closeDsmlBlock 又清空 window —— 分片边界落在开标签后时 parameter 整段丢失
+          // （实测同一条 DSML 块约 3/4 的分片步长会得到 arguments: {}）。
+          window = ""
           inside = true
           dsml = true
-          block = mark
+          block = mark + afterMark
           // 极少数情况：开、闭标记在同一片段内
           const close = block.search(DSML_BLOCK_CLOSE_RE)
           if (close >= 0) {
@@ -1550,6 +1640,7 @@ export function createMidTextExtractor(tools) {
           return out
         }
         // 孤立 DSML 标记（calls begin/end、parameter 闭合残片、sep 等）：吞掉，继续找
+        window = afterMark
         continue
       }
 
