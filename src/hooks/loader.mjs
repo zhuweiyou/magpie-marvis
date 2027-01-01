@@ -26,6 +26,7 @@ import {
 } from "../marvis/tool-bridge.mjs"
 import { unpackToolCallStream } from "../marvis/tool-unpack-stream.mjs"
 import { requestGate } from "../marvis/request-gate.mjs"
+import { relayChatResponse } from "../marvis/relay-chat.mjs"
 
 /**
  * 上游说「模型不行」的信号 —— 只收**模型级**的，映射成 404（搁置这个模型，不打死账号）。
@@ -179,6 +180,9 @@ export function loaderHook(input, options = {}) {
         // 可选：平滑流式输出（插件卡上的开关，默认关）。环境变量 MARVIS_STREAM_SMOOTH=1 也认。
         const streamSmooth = optionBoolean(input, "stream_smooth", false)
           || String(process.env.MARVIS_STREAM_SMOOTH ?? "").trim() === "1"
+        // 实验开关：MARVIS_WS_RELAY=1 时 /chat/completions 改走云端 WS relay（agent.run），
+        // 不再打 HTTP /v1/chat/completions（见 src/marvis/relay-chat.mjs）。
+        const relayEnabled = String(process.env.MARVIS_WS_RELAY ?? "").trim() === "1"
         const url = typeof target === "string" ? target : target instanceof URL ? target.href : target.url
 
         // 请求形状按 URL 定，不靠字段猜：Anthropic 的 system 是顶层字段、Responses 用 instructions，
@@ -611,6 +615,11 @@ export function loaderHook(input, options = {}) {
               changed = true
             }
             requestJson = json
+            // 实验：WS relay 分支（MARVIS_WS_RELAY=1）——chat/completions 改走云端 agent.run。
+            // 放在参数归一之后、HTTP 专属处理（官方 system 前缀 / 桥接 body）之前。
+            if (relayEnabled && wireShape === "chat") {
+              return await relayChatResponse(creds, json, { signal: init?.signal })
+            }
             const canonical = canonicalModelId(json.model)
             if (canonical === IMAGE_SLOT) {
               // 图像生成模型不能当对话模型用：本地 404（模型级错误，不打死账号）。
