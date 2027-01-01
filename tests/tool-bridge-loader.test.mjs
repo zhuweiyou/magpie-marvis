@@ -97,7 +97,7 @@ test("内置行为：无 system 的请求自动补官方模板", async () => {
   }, noSystem)
 })
 
-test("带 tools 的请求：首发即文本桥接（tools 字段被移除、协议进 user）", async () => {
+test("带 tools 的请求：首发即文本桥接（tools 字段被移除、协议进 system）", async () => {
   const toolsBody = () => ({
     model: MODEL,
     messages: [
@@ -115,15 +115,17 @@ test("带 tools 的请求：首发即文本桥接（tools 字段被移除、协�
     const parsed = JSON.parse(calls[0].body)
     assert.equal(parsed.tools, undefined)
     assert.equal(parsed.tool_choice, undefined)
-    // 官方前缀仍在 system
-    assert.ok(parsed.messages[0].content.startsWith(OFFICIAL_SYSTEM_MARKER))
-    // 桥接协议在最后一条 user
+    // 官方前缀仍在 system，桥接协议也固定在 system（官方模板之后）——不再进最后一条 user
+    const system = parsed.messages[0].content
+    assert.equal(parsed.messages[0].role, "system")
+    assert.ok(system.startsWith(OFFICIAL_SYSTEM_MARKER))
+    assert.match(system, /【工具调用协议】/)
+    assert.match(system, /### read/)
+    assert.match(system, /### bash/)
+    assert.match(system, /<tool_call>/)
     const lastUser = parsed.messages[parsed.messages.length - 1]
     assert.equal(lastUser.role, "user")
-    assert.match(lastUser.content, /【工具调用协议】/)
-    assert.match(lastUser.content, /### read/)
-    assert.match(lastUser.content, /### bash/)
-    assert.match(lastUser.content, /<tool_call>/)
+    assert.doesNotMatch(lastUser.content, /【工具调用协议】/)
   }, toolsBody)
 })
 
@@ -317,18 +319,20 @@ test("parseBridgedToolCalls：arguments 里的裸换行自动补转义（heredoc
   assert.equal(rest, "")
 })
 
-test("协议不随历史累积：上一轮注入的协议在新一轮请求里被剥掉", async () => {
+test("协议进 system 且不随历史累积：旧版残留在 user 里的协议被剥掉", async () => {
   const { buildBridgeBody } = await import("../src/marvis/tool-bridge.mjs")
   const tools = [{ type: "function", function: { name: "read", description: "读", parameters: { type: "object", properties: { p: { type: "string" } } } } }]
-  // 第 1 轮
+  // 第 1 轮：协议在 system 固定位置，不在 user
   const first = buildBridgeBody({ model: "m", messages: [{ role: "user", content: "读文件" }], tools })
-  const injected = first.messages[first.messages.length - 1].content
-  assert.match(injected, /【工具调用协议】/)
-  // 第 2 轮：上一轮注入过协议的消息回到历史
+  assert.equal(first.messages[0].role, "system")
+  const block = first.messages[0].content
+  assert.match(block, /【工具调用协议】/)
+  assert.doesNotMatch(first.messages[1].content, /【工具调用协议】/)
+  // 第 2 轮：0.20.x 时代注入在 user 末尾的协议残留在历史里
   const second = buildBridgeBody({
     model: "m",
     messages: [
-      { role: "user", content: injected },
+      { role: "user", content: `读文件\n\n${block}` },
       { role: "assistant", content: null, tool_calls: [{ id: "c1", type: "function", function: { name: "read", arguments: '{"p":"/a"}' } }] },
       { role: "tool", tool_call_id: "c1", content: "内容" },
       { role: "user", content: "继续" },
@@ -338,9 +342,61 @@ test("协议不随历史累积：上一轮注入的协议在新一轮请求里�
   const all = second.messages.map((m) => (typeof m.content === "string" ? m.content : "")).join("\n")
   const count = (all.match(/【工具调用协议】/g) || []).length
   assert.equal(count, 1, `协议应恰好 1 份，实际 ${count} 份（历史累积）`)
-  // 上一轮的协议被剥掉，但正文保留
-  assert.match(second.messages[0].content, /读文件/)
-  assert.doesNotMatch(second.messages[0].content, /【工具调用协议】/)
+  // 历史里旧的协议被剥掉，正文保留；协议只在 system
+  assert.equal(second.messages[0].role, "system")
+  assert.match(second.messages[0].content, /【工具调用协议】/)
+  assert.equal(second.messages[1].content, "读文件")
+})
+
+test("协议写进 system 固定前缀：连续两轮请求的 system 逐字节一致（前缀缓存）", async () => {
+  const { buildBridgeBody } = await import("../src/marvis/tool-bridge.mjs")
+  const tools = [{ type: "function", function: { name: "read", description: "读", parameters: { type: "object", properties: { p: { type: "string" } } } } }]
+  const round1 = buildBridgeBody({
+    model: "m",
+    messages: [
+      { role: "system", content: "persona" },
+      { role: "user", content: "第一轮" },
+    ],
+    tools,
+  })
+  const round2 = buildBridgeBody({
+    model: "m",
+    messages: [
+      { role: "system", content: "persona" },
+      { role: "user", content: "第一轮" },
+      { role: "assistant", content: "好的" },
+      { role: "user", content: "第二轮" },
+    ],
+    tools,
+  })
+  assert.equal(round1.messages[0].role, "system")
+  assert.equal(round1.messages[0].content, round2.messages[0].content)
+  const lastUser = round2.messages[round2.messages.length - 1]
+  assert.equal(lastUser.role, "user")
+  assert.doesNotMatch(lastUser.content, /【工具调用协议】/)
+})
+
+test("anthropic / responses 形态维持原逻辑：协议仍在最后一条 user，不改顶层字段", async () => {
+  const { buildBridgeBody } = await import("../src/marvis/tool-bridge.mjs")
+  const tools = [{ name: "read", description: "读", input_schema: { type: "object", properties: { p: { type: "string" } } } }]
+
+  const anthropic = buildBridgeBody({
+    model: "m",
+    system: "自定义 persona",
+    messages: [{ role: "user", content: "读文件" }],
+    tools,
+  })
+  assert.equal(anthropic.system, "自定义 persona")
+  assert.match(anthropic.messages[anthropic.messages.length - 1].content, /【工具调用协议】/)
+
+  const responses = buildBridgeBody({
+    model: "m",
+    instructions: "自定义 persona",
+    messages: [{ role: "user", content: "读文件" }],
+    tools,
+  })
+  assert.equal(responses.instructions, "自定义 persona")
+  assert.match(responses.messages[responses.messages.length - 1].content, /【工具调用协议】/)
 })
 
 const leakToolsBody = () => ({

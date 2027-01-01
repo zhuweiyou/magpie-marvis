@@ -7,7 +7,9 @@
 // 因此带 tools 的请求不再走原生 function calling，直接改造：
 //   1. 删 tools / tool_choice / parallel_tool_calls 等字段；
 //   2. 历史里的 assistant.tool_calls 摊平成 <tool_call> 文本、role:"tool" 变 user；
-//   3. 工具定义 + 调用协议写进最后一条 user 消息（不动 system 前缀，保 cache）；
+//   3. 工具定义 + 调用协议：chat 形态写进 system 固定前缀（不再放最后一条 user——
+//      那条每轮都变，协议后面的前缀缓存全废，issue #31，命中 96% → 75%）；
+//      anthropic / responses 形态维持原逻辑（追加到最后一条 user）；
 //   4. 上游保持流式（协议说明要求模型把工具调用放在回复**开头**，
 //      响应侧只对「疑似工具调用」的开头短暂缓冲，普通文本零缓冲直通——见 loader 的 unpack 层）；
 //   5. 响应解析 <tool_call>{...}</tool_call> 还原成标准 OpenAI tool_calls。
@@ -167,7 +169,7 @@ export function textOf(c) {
   return ""
 }
 
-/** 工具定义 + 调用协议说明（追加到最后一条 user 消息） */
+/** 工具定义 + 调用协议说明（写进 system 固定前缀，见 injectBridgeSystemPrompt） */
 export function toolBridgePrompt(tools) {
   const defs = (Array.isArray(tools) ? tools : []).map(toolDef).filter(Boolean)
   if (!defs.length) return ""
@@ -269,10 +271,11 @@ const PROMPT_BODY_MARK = "【工具调用协议】"
 /**
  * 剥掉一段正文里残留的协议。
  *
- * ⚠ 必须剥，否则协议在历史里逐轮累积（2027-01-01 实测翻车）：每轮
- * injectBridgePrompt 都往最后一条 user 追加协议，而上一轮注入的那份已经跟着
- * 工具结果回到了历史 —— 第 N 轮请求里协议就有 N 份。几轮后模型读到大量重复的
- * 系统提示词，开始**复述协议本身**，正文里冒出整段工具定义。
+ * ⚠ 必须剥，否则协议在历史里逐轮累积（2027-01-01 实测翻车）：0.20.x 曾把协议
+ * 追加到最后一条 user，而上一轮注入的那份会跟着工具结果回到历史 —— 第 N 轮请求
+ * 里协议就有 N 份。几轮后模型读到大量重复的系统提示词，开始**复述协议本身**，
+ * 正文里冒出整段工具定义。协议现已改放 system 固定前缀（不再进历史），这里保留
+ * 以兼容 0.20.x 旧会话历史里的残留。
  *
  * 协议总是整段贴在消息末尾，按最后一个标记切尾即可。
  */
@@ -307,7 +310,7 @@ function stripBridgePrompts(messages) {
   return messages
 }
 
-/** 把工具协议追加到最后一条 user 消息；没有 user 就补一条 */
+/** 把工具协议追加到最后一条 user 消息；没有 user 就补一条（anthropic / responses 形态维持原逻辑） */
 export function injectBridgePrompt(messages, prompt) {
   if (!prompt) return messages
   const block = BRIDGE_PROMPT_HEADER + prompt
@@ -327,7 +330,34 @@ export function injectBridgePrompt(messages, prompt) {
 }
 
 /**
- * 构造桥接请求体：删 tools 等字段、摊平历史、协议写进 user。
+ * 把工具协议写进 chat 形态的 system 固定前缀位置（messages[0]）。
+ *
+ * 以前是追加到最后一条 user（injectBridgePrompt）：那条消息每轮都在变，
+ * 从它往后的 DeepSeek 前缀缓存全部失效。协议本体可达十几 k token（工具多时），
+ * 命中率会从 96% 掉到 75%（issue #31）。写进 system 后位置固定在请求开头，
+ * 连续轮次逐字节一致。
+ *
+ * 走 buildBridgeBody 时 flattenToolHistory 已把历史里的 system 折成 user，所以
+ * 第一条通常不是 system —— 这里 unshift 一条纯协议 system，随后由
+ * prependOfficialSystem 冠上官方模板（最终 = 官方模板 + 协议）。
+ */
+export function injectBridgeSystemPrompt(messages, prompt) {
+  if (!prompt) return messages
+  const block = BRIDGE_PROMPT_HEADER + prompt
+  const first = messages[0]
+  if (first && first.role === "system") {
+    const text = typeof first.content === "string" ? first.content : textOf(first.content)
+    messages[0] = { ...first, content: (text ? `${text}\n\n` : "") + block }
+    return messages
+  }
+  messages.unshift({ role: "system", content: block })
+  return messages
+}
+
+/**
+ * 构造桥接请求体：删 tools 等字段、摊平历史。
+ * chat 形态把协议写进 system 固定前缀；anthropic / responses（顶层 system / instructions）
+ * 维持原逻辑（协议追加到最后一条 user）。
  * 原样返回 null 表示无需桥接（没有工具或没有 messages）。
  */
 export function buildBridgeBody(json) {
@@ -347,10 +377,15 @@ export function buildBridgeBody(json) {
   delete out.functions
   delete out.function_call
   delete out.stream_options
-  // ⚠ 先剥掉历史里残留的协议再摊平：上一轮注入的那份会跟着工具结果回到历史，
-  //   不剥就会逐轮累积（第 N 轮 N 份），几轮后模型开始复述协议本身。
+  // ⚠ 先剥掉历史里残留的协议再摊平：0.20.x 时代注入在 user 里的那份会跟着工具结果
+  //   回到历史，不剥就会逐轮累积（第 N 轮 N 份），几轮后模型开始复述协议本身。
   out.messages = flattenToolHistory(stripBridgePrompts(out.messages), json.tools)
-  injectBridgePrompt(out.messages, toolBridgePrompt(json.tools))
+  const bridgePrompt = toolBridgePrompt(json.tools)
+  if (json.instructions !== undefined || typeof json.system === "string" || Array.isArray(json.system)) {
+    injectBridgePrompt(out.messages, bridgePrompt)
+  } else {
+    injectBridgeSystemPrompt(out.messages, bridgePrompt)
+  }
   return out
 }
 

@@ -633,7 +633,7 @@ export function loaderHook(input, options = {}) {
                 changed = true
               }
               // 文本桥接（2027-01-01 起上游拒绝任何非空 tools 字段，issue #22）：
-              // 删 tools / tool_choice，工具定义与协议写进最后一条 user，历史摊平成文本。
+              // 删 tools / tool_choice，工具定义与协议写进 system 固定前缀（issue #31），历史摊平成文本。
               // 响应侧在 unpackResponse 里解析 <tool_call> 还原成标准 tool_calls。
               const bridged = buildBridgeBody(json)
               if (bridged) {
