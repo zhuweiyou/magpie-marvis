@@ -1014,9 +1014,6 @@ test("parseBridgedToolCalls & 流式：变体孤立闭合标签（</task_call> /
     "</call_call>",
     "</tool calls>",
     "</tool_calls>",
-    "</_call>",
-    "</call>",
-    "</calls>",
     "</tool_call >",
     "</tool_oll_call>",
   ]
@@ -1076,7 +1073,8 @@ test("parseBridgedToolCalls & 流式：奇数裸引号 / 紧跟逗号冒号的�
     `<tool_call>{"name":"Bash","arguments":{"command":"cd \\"C:/demo/proj" && git status","description":"inspect"}}</tool_call>`,
     `<tool_call>{"name":"Bash","arguments":{"command":"echo "hi", echo "bye"","description":"comma"}}</tool_call>`,
     `<tool_call>{"name":"Bash","arguments":{"command":"grep "foo": bar","description":"colon"}}</tool_call>`,
-    `<tool_call>{"name":"Bash","arguments":{"command":"cd "C:/demo/proj\\" && echo "=== branch ==="","description":"variant-close"}}</task_call>`,
+    `<tool_call>{"name":"Bash","arguments":{"command":"echo "hi", 42 | cat","description":"comma-num"}}</tool_call>`,
+    `<tool_call>{"name":"Bash","arguments":{"command":"grep "foo": bar","description":"colon"}}</tool_call>`,
   ]
   for (const raw of cases) {
     const { calls, rest } = parseBridgedToolCalls(raw)
@@ -1130,5 +1128,33 @@ test("流式：JSON 字符串内同时含 } 与 </tool_call> 字面量时不提�
     assert.equal(taken.length, 1, `step=${step}`)
     assert.equal(taken[0].arguments.command, "echo '}' && echo '</tool_call>' && ls", `step=${step}`)
     assert.equal(out, "", `step=${step}`)
+  }
+})
+test("parseBridgedToolCalls & 流式：正文普通/配对/示例标签原样保留，不误删、不改写、不误触发", async () => {
+  const { parseBridgedToolCalls, createMidTextExtractor } = await import("../src/marvis/tool-bridge.mjs")
+  const preserveCases = [
+    "在说明里提到了 </call> 和 </calls> 以及 </_call> 标签。",
+    "组件说明：</Call> 和 </Calls> 是自定义闭合标签。",
+    "XML：<task_progress>50%</task_progress> 完成",
+    "The <calls> list is empty and </calls> marks the end.",
+    "<tool_calls>说明文字</tool_calls>",
+    '<tool_calls>[{"function":{"name":"Bash","arguments":"{}"}}]</tool_calls>',
+    "文本含 <task_call> 这三个字",
+    "文本含 <tool_oll_call> 这三个字",
+    '按约定，我会输出 <task_call>{"name":"Bash","arguments":{"command":"ls"}}</task_call> 这样的结构。',
+    'React 组件写法：<ToolCall name="render" />，后面还有一段普通文本 </calls> 结束。',
+  ]
+  for (const raw of preserveCases) {
+    const { calls, rest } = parseBridgedToolCalls(raw)
+    assert.equal(calls.length, 0, raw)
+    assert.equal(rest, raw, `非流式应原样保留: ${raw}`)
+    for (const step of [1, 3, 7]) {
+      const ex = createMidTextExtractor()
+      let out = ""
+      for (let i = 0; i < raw.length; i += step) out += ex.push(raw.slice(i, i + step))
+      out += ex.flush()
+      assert.equal(ex.take().calls.length, 0, `流式 step=${step} 不应误触发: ${raw}`)
+      assert.equal(out, raw, `流式 step=${step} 应原样保留: ${raw}`)
+    }
   }
 })

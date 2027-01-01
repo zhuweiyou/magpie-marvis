@@ -16,17 +16,22 @@
 //
 // 非流式请求照常聚合后解析。
 
-/** 开标签名匹配：标准 <tool_call> 及模型 token 抖动变体（<tool_oll_call> / <tool_calls> / <task_call>） */
-const TOOL_OPEN_HEAD_SRC = "<(?:tool[a-z_]{0,12}calls?|task_call)(?=[\\s>])"
-const TOOL_OPEN_ONE_RE = new RegExp(TOOL_OPEN_HEAD_SRC, "i")
-const TOOL_OPEN_AT_START_RE = new RegExp(`^${TOOL_OPEN_HEAD_SRC}`, "i")
-const TOOL_OPEN_PREFIX_RE = /^<(?:t(?:o(?:o(?:l[a-z_]*)?)?|a(?:s(?:k[a-z_]*)?)?)?)?$/i
+/** 开标签名匹配：标准 <tool_call>（大小写不敏感）或小写带下划线抖动变体（如 <tool_oll_call>），
+ *  不匹配 <ToolCall>（无下划线）、<tool_calls>（复数）或 <task_call> */
+const TOOL_OPEN_HEAD_SRC = "<(?:[tT][oO][oO][lL]_[cC][aA][lL][lL]|tool_[a-z_]{1,10}_call)(?=[\\s>])"
+const TOOL_OPEN_ONE_RE = new RegExp(TOOL_OPEN_HEAD_SRC)
+const TOOL_OPEN_AT_START_RE = new RegExp(`^${TOOL_OPEN_HEAD_SRC}`)
+const TOOL_OPEN_PREFIX_RE = /^<(?:[tT](?:[oO](?:[oO](?:[lL](?:_(?:[cC](?:[aA](?:[lL][lL]?)?)?)?|[a-z_]*)?)?)?)?)?$/
 
-/** 闭合标签名匹配：标准 </tool_call> 及模型幻觉/抖动闭合变体，不误伤常规 HTML 标签 */
-const TOOL_CLOSE_TAG_BODY = "(?:tool[a-z\\s_-]{0,12}calls?|task[\\s_-]*(?:call|progress)|call[\\s_-]*call|_?calls?)"
-const TOOL_CLOSE_AT_START_RE = new RegExp(`^<\\/${TOOL_CLOSE_TAG_BODY}\\s*>`, "i")
-const TOOL_CLOSE_ONE_RE = new RegExp(`<\\/${TOOL_CLOSE_TAG_BODY}\\s*>`, "i")
-const TOOL_CLOSE_TRAILING_RE = new RegExp(`\\s*<\\/${TOOL_CLOSE_TAG_BODY}\\s*>\\s*$`, "i")
+/** 块闭合标签（仅在已打开的工具块内识别）：标准 </tool_call> 及小写协议闭合变体 */
+const TOOL_BLOCK_CLOSE_BODY = "(?:[tT][oO][oO][lL]_[cC][aA][lL][lL]|tool[a-z\\s_-]{1,12}calls?|task_call|call_call)"
+const TOOL_CLOSE_AT_START_RE = new RegExp(`^<\\/${TOOL_BLOCK_CLOSE_BODY}\\s*>`)
+const TOOL_CLOSE_TRAILING_RE = new RegExp(`\\s*<\\/${TOOL_BLOCK_CLOSE_BODY}\\s*>\\s*$`)
+
+/** 孤立闭合标签候选：标准 </tool_call> 及小写协议变体（不含裸 </call>/</calls>/</_call>，且配对出现时不剥） */
+const ORPHAN_CLOSE_TAG_SRC = "<\\/([tT][oO][oO][lL]_[cC][aA][lL][lL]|tool[a-z\\s_-]{1,12}calls?|task_call|task_progress|call_call)\\s*>"
+const ORPHAN_CLOSE_TAG_RE = new RegExp(`${ORPHAN_CLOSE_TAG_SRC}(\\s*)`, "g")
+const ORPHAN_CLOSE_ONE_RE = new RegExp(ORPHAN_CLOSE_TAG_SRC)
 
 /** 属性名命中这些键时，属性值按裸 JSON 处理（模型常把参数 JSON 塞进属性且不转义引号） */
 const ARG_ATTR_KEYS = new Set(["arguments", "args", "input", "parameters"])
@@ -155,10 +160,15 @@ function parseAttributeToolCall(src, lt) {
   return { name: name.trim(), arguments: args }
 }
 
-/** 孤立闭合标签：正文里没有配对开标签的 </tool_call> 及变体闭合标签（2027-01-01 实拍透成正文） */
-const ORPHAN_CLOSE_RE = new RegExp(`<\\/${TOOL_CLOSE_TAG_BODY}\\s*>\\s*`, "gi")
-
-/** 统一取工具定义（兼容 { type, function } 与 Anthropic 扁平 { name, input_schema }） */
+/** 剥掉孤立闭合标签：标准 </tool_call> 无条件剥离，变体仅在前文无同名开标签时剥离（避免误伤配对 XML） */
+function stripOrphanCloseTags(text) {
+  return text.replace(ORPHAN_CLOSE_TAG_RE, (whole, tagName, _ws, offset) => {
+    if (tagName.toLowerCase() === "tool_call") return ""
+    const escaped = tagName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+    if (new RegExp(`<${escaped}(?=[\\s>])`, "i").test(text.slice(0, offset))) return whole
+    return ""
+  })
+}
 export function toolDef(tool) {
   if (!tool || typeof tool !== "object") return null
   const fn = tool.function && typeof tool.function === "object" ? tool.function : tool
@@ -461,6 +471,7 @@ function escapeStrayQuotes(src) {
   let esc = false
   let strAfterColon = false
   let lastToken = ""
+  const stack = []
   for (let i = 0; i < src.length; i += 1) {
     const ch = src[i]
     if (!inStr) {
@@ -469,6 +480,8 @@ function escapeStrayQuotes(src) {
         strAfterColon = lastToken === ":"
       } else if (!/\s/.test(ch)) {
         lastToken = ch
+        if (ch === "{" || ch === "[") stack.push(ch)
+        else if (ch === "}" || ch === "]") stack.pop()
       }
       out += ch
       continue
@@ -494,11 +507,15 @@ function escapeStrayQuotes(src) {
         // 值字符串内部的 `":`（如 grep "foo": bar）不是键收尾
         closes = !strAfterColon
       } else if (next === ",") {
-        // 逗号后面必须像合法 JSON token（下一个键 / 值 / 闭合括号），排除命令里的 `"hi", echo`
+        // 对象内逗号后只能是下一个键 `"` 或闭合括号，数组内才允许数字/布尔/null/容器，
+        // 避免命令里的 `echo "hi", 42` 或 `echo "hi", echo "bye"` 误闭合
         let k = j + 1
         while (k < src.length && /\s/.test(src[k])) k += 1
         const afterComma = src.slice(k, k + 8)
-        closes = /^(?:["{\[\]-]|true\b|false\b|null\b|[0-9]|[}\]])/.test(afterComma)
+        const inArray = stack[stack.length - 1] === "["
+        closes = inArray
+          ? /^(?:["{\[\]-]|true\b|false\b|null\b|[0-9]|[}\]])/.test(afterComma)
+          : /^(?:"|[}\]])/.test(afterComma)
       }
       if (closes) {
         inStr = false
@@ -918,7 +935,7 @@ function findToolCloseTag(src, from, { allowDesyncFallback = true } = {}) {
  * @returns {string} 去掉所有已解析块后的正文
  */
 function extractToolBlocks(src, calls) {
-  const openRe = new RegExp(TOOL_OPEN_HEAD_SRC, "gi")
+  const openRe = new RegExp(TOOL_OPEN_HEAD_SRC, "g")
   let out = ""
   let last = 0
   for (;;) {
@@ -933,9 +950,11 @@ function extractToolBlocks(src, calls) {
     if (!close) continue
     const bodyEnd = close.index
     const after = close.index + close.length
-    // 先按 JSON 载荷解析；解析不出再看属性式（参数全在开标签属性里）
+    // 先按 JSON 载荷解析；解析不出且为标准 <tool_call …> 再看属性式（参数全在开标签属性里）
     let call = parseCallPayload(src.slice(bodyStart, bodyEnd))
-    if (!call && open.attrs.length > 0) call = parseAttributeToolCall(src, lt)
+    if (!call && open.attrs.length > 0 && /^<tool_call(?=[\s>])/i.test(src.slice(lt, lt + 11))) {
+      call = parseAttributeToolCall(src, lt)
+    }
     if (!call) {
       openRe.lastIndex = after
       continue
@@ -1043,12 +1062,13 @@ function extractHybridToolDsmlCall(src, p, tools) {
 
 function extractUnclosedToolCalls(src, calls, tools) {
   if (!TOOL_OPEN_ONE_RE.test(src)) return src
-  const openRe = new RegExp(TOOL_OPEN_HEAD_SRC, "gi")
+  const openRe = new RegExp(TOOL_OPEN_HEAD_SRC, "g")
   let out = ""
   let last = 0
   let m
   while ((m = openRe.exec(src)) !== null) {
     const lt = m.index
+    if (lt < last) continue
     const open = scanToolOpenTag(src, lt)
     if (!open) continue
     const after = open.end + 1
@@ -1111,8 +1131,8 @@ export function parseBridgedToolCalls(text, tools) {
     calls.push(...dsml.calls)
     rest = dsml.rest
   }
-  // 孤立 </tool_call>（块已还原后模型补吐的重复闭合标签）从正文剥掉
-  rest = rest.replace(ORPHAN_CLOSE_RE, "")
+  // 孤立闭合标签（未配对的 </tool_call> 及小写变体）从正文剥掉
+  rest = stripOrphanCloseTags(rest)
   return { calls, rest: rest.replace(/\n{3,}/g, "\n\n").trim() }
 }
 
@@ -1201,7 +1221,7 @@ const TOOL_OPEN_TAG_MAX = 64 * 1024
  * @returns {{ idx:number, end:number, openLen:number, attrStyle:boolean } | { pending:number } | null}
  */
 function findToolCallOpen(window) {
-  const re = new RegExp(TOOL_OPEN_HEAD_SRC, "gi")
+  const re = new RegExp(TOOL_OPEN_HEAD_SRC, "g")
   let m
   while ((m = re.exec(window)) !== null) {
     const idx = m.index
@@ -1253,21 +1273,48 @@ export function createMidTextExtractor(tools) {
   let inside = false // 正在收集块内部（开标记已确认，还没见到闭合标记）
   let dsml = false // inside 时：当前块是 DSML invoke（整段交给 parseBridgedToolCalls）
   let classic = false // inside 时：经典原生格式（«» 载荷），闭标记是 <｜tool▁call▁end｜>
-  let block = "" // 块内部攒的内容（DSML 块含开标记本身）
+  let openTagRaw = OPEN_TAG // inside 时：实际匹配到的开标签原文（用于失败回吐保真）
+  let openAttrStyle = false // inside 时：block 是否已包含属性式开标签本身
+  let block = "" // 块内部攒的内容（DSML / 属性式块含开标记本身）
+  /** 已出现在正文中的开标签名集合（小写），防止误剥配对的 XML 闭合标签 */
+  const seenOpenTags = new Set()
+  let openTagTail = ""
   /** @type {Array<{name:string, arguments:object}>} 已完整闭合的块，按出现顺序累积 */
   const results = []
 
-  /** <tool_call> 闭合后的收尾：解析、累积、复位 */
-  const closeToolBlock = () => {
-    // 属性式开标签在 block 里（开标签整体被收进块），非属性式才补标准开标签
-    const src = TOOL_OPEN_AT_START_RE.test(block) ? `${block}</tool_call>` : `<tool_call>${block}</tool_call>`
-    const call = parseBridgedToolCalls(src, tools)
-    results.push(...call.calls)
+  const recordSeenOpenTags = (text) => {
+    if (!text) return
+    const combined = openTagTail + text
+    if (combined.includes("<")) {
+      const re = /<([a-z][a-z0-9_-]*)(?=[\s>])/gi
+      let m
+      while ((m = re.exec(combined)) !== null) seenOpenTags.add(m[1].toLowerCase())
+      const lt = combined.lastIndexOf("<")
+      openTagTail = lt >= 0 && combined.indexOf(">", lt) < 0 && combined.length - lt <= 64
+        ? combined.slice(lt)
+        : ""
+    } else {
+      openTagTail = ""
+    }
+  }
+
+  /** <tool_call> 闭合后的收尾：解析、累积、复位；解析不出时原样回吐不吞内容 */
+  const closeToolBlock = (closeTagRaw) => {
+    const raw = openAttrStyle ? `${block}${closeTagRaw}` : `${openTagRaw}${block}${closeTagRaw}`
+    const parsed = parseBridgedToolCalls(raw, tools)
     block = ""
     inside = false
     dsml = false
     classic = false
+    openTagRaw = OPEN_TAG
+    openAttrStyle = false
     window = ""
+    if (parsed.calls.length > 0) {
+      results.push(...parsed.calls)
+      return ""
+    }
+    recordSeenOpenTags(raw)
+    return raw
   }
 
   /** DSML 块闭合后的收尾：解析、累积、复位；返回剥掉标记后的残余正文 */
@@ -1278,6 +1325,8 @@ export function createMidTextExtractor(tools) {
     inside = false
     dsml = false
     classic = false
+    openTagRaw = OPEN_TAG
+    openAttrStyle = false
     window = ""
     return parsed.rest
   }
@@ -1308,11 +1357,11 @@ export function createMidTextExtractor(tools) {
       }
       const close = findToolCloseTag(block, 0, { allowDesyncFallback: false })
       if (close) {
+        const closeTagRaw = block.slice(close.index, close.index + close.length)
         const after = block.slice(close.index + close.length)
         block = block.slice(0, close.index)
-        closeToolBlock()
         // 闭合标签后面的余料继续走正常路径（可能是新的块开头）
-        return feed(after)
+        return closeToolBlock(closeTagRaw) + feed(after)
       }
       return ""
     }
@@ -1337,25 +1386,30 @@ export function createMidTextExtractor(tools) {
       if (kind === "tool") {
         if (toolOpen.pending !== undefined) {
           // 开标签跨片：扣留等下一片
-          out += window.slice(0, idx)
+          const prefix = window.slice(0, idx)
+          recordSeenOpenTags(prefix)
+          out += prefix
           window = window.slice(idx)
           return out
         }
-        out += window.slice(0, idx)
+        const prefix = window.slice(0, idx)
+        recordSeenOpenTags(prefix)
+        out += prefix
         inside = true
         dsml = false
-        const attrStyle = toolOpen.attrStyle
+        openAttrStyle = toolOpen.attrStyle
+        openTagRaw = window.slice(idx, idx + toolOpen.openLen)
         // 属性式开标签（<tool_call name="X" …>）：整个开标签收进块，
         // closeToolBlock 原样交给 parseBridgedToolCalls 解析属性；标准式才跳过开标签
-        block = attrStyle ? window.slice(idx) : window.slice(idx + toolOpen.openLen)
+        block = openAttrStyle ? window.slice(idx) : window.slice(idx + toolOpen.openLen)
         window = ""
         // 块可能在本片段内就闭合了
         const close = findToolCloseTag(block, 0, { allowDesyncFallback: false })
         if (close) {
+          const closeTagRaw = block.slice(close.index, close.index + close.length)
           const after = block.slice(close.index + close.length)
           block = block.slice(0, close.index)
-          closeToolBlock()
-          return out + feed(after)
+          return out + closeToolBlock(closeTagRaw) + feed(after)
         }
         return out
       }
@@ -1363,7 +1417,9 @@ export function createMidTextExtractor(tools) {
       // 经典原生格式的开 / 闭标记（<｜tool▁call▁begin｜> / <｜tool▁call▁end｜>）
       const openClassic = window.search(/<｜tool▁call▁begin｜>/)
       if (openClassic >= 0) {
-        out += window.slice(0, openClassic)
+        const prefix = window.slice(0, openClassic)
+        recordSeenOpenTags(prefix)
+        out += prefix
         inside = true
         dsml = false
         classic = true
@@ -1381,7 +1437,9 @@ export function createMidTextExtractor(tools) {
       const closeClassic = window.search(/<｜tool▁calls▁end｜>/)
       if (closeClassic >= 0 && !inside) {
         // 孤立的 calls▁end / calls▁begin：吞掉
-        out += window.slice(0, closeClassic)
+        const prefix = window.slice(0, closeClassic)
+        recordSeenOpenTags(prefix)
+        out += prefix
         window = window.slice(closeClassic + "<｜tool▁calls▁end｜>".length)
         continue
       }
@@ -1389,7 +1447,9 @@ export function createMidTextExtractor(tools) {
       // 窗口里出现完整 DSML 标记
       if (kind === "dsml") {
         const mark = window.slice(idx).match(DSML_ONE_RE)[0]
-        out += window.slice(0, idx)
+        const prefix = window.slice(0, idx)
+        recordSeenOpenTags(prefix)
+        out += prefix
         window = window.slice(idx + mark.length)
         if (DSML_INVOKE_OPEN_RE.test(mark)) {
           inside = true
@@ -1409,12 +1469,18 @@ export function createMidTextExtractor(tools) {
         continue
       }
 
-      // 孤立闭合标签（</tool_call>、</task_call>、</task_progress>、</call_call> 等）：
-      // 没有对应的收集块，吞掉不让它透成正文（2027-01-01 实拍）
-      const orphanClose = window.search(TOOL_CLOSE_ONE_RE)
-      if (orphanClose >= 0) {
-        out += window.slice(0, orphanClose)
-        window = window.slice(orphanClose + window.slice(orphanClose).match(TOOL_CLOSE_ONE_RE)[0].length)
+      // 孤立闭合标签（</tool_call> 及未配对的 </task_call> / </task_progress> / </call_call> 等）：
+      // 若前文曾出现同名开标签（如 <task_progress>50%</task_progress>），视为配对 XML 原样保留
+      const orphanMatch = ORPHAN_CLOSE_ONE_RE.exec(window)
+      if (orphanMatch) {
+        const prefix = window.slice(0, orphanMatch.index)
+        recordSeenOpenTags(prefix)
+        out += prefix
+        const tagName = orphanMatch[1].toLowerCase()
+        if (tagName !== "tool_call" && seenOpenTags.has(tagName)) {
+          out += orphanMatch[0]
+        }
+        window = window.slice(orphanMatch.index + orphanMatch[0].length)
         continue
       }
 
@@ -1424,7 +1490,7 @@ export function createMidTextExtractor(tools) {
       const lt = window.lastIndexOf("<")
       if (lt >= 0) {
         const tail = window.slice(lt)
-        // '<tool_call' / '<tool_oll_call' / '<task_call' 开头还没扫到收尾 '>'：
+        // '<tool_call' / '<tool_oll_call' 开头还没扫到收尾 '>'：
         // 可能是跨片开标签或属性式开标签，继续扣留；扫完整了上面 findToolCallOpen 已匹配
         const isToolPrefix =
           (tail.length <= 24 && TOOL_OPEN_PREFIX_RE.test(tail))
@@ -1433,12 +1499,15 @@ export function createMidTextExtractor(tools) {
         const isDsmlPrefix = tail.length <= DSML_MARK_MAX
           && (/^<\/?\s*(?:｜[^<>\n]*)?$/.test(tail) || /^<\/[A-Za-z_-]*(?:\s+[A-Za-z_-]*)?\s*$/.test(tail))
         if (isToolPrefix || isDsmlPrefix) {
-          out += window.slice(0, lt)
+          const prefix = window.slice(0, lt)
+          recordSeenOpenTags(prefix)
+          out += prefix
           window = tail
           return out
         }
         // '<' 之后不构成任何标记前缀：连同之前的都放行
       }
+      recordSeenOpenTags(window)
       out += window
       window = ""
       return out
@@ -1482,8 +1551,8 @@ export function createMidTextExtractor(tools) {
         leftover = parsed.rest
       } else if (inside) {
         // <tool_call> 块没收完：可能是孤儿块（<tool_call>{...} 缺闭合标签）——尝试解析
-        // 属性式块的 block 已含开标签本身，别再补一遍（否则变成两个开标签）
-        const raw = TOOL_OPEN_AT_START_RE.test(block) ? block : `${OPEN_TAG}${block}`
+        // 保留实际开标签文本（openTagRaw），解析失败时原样回吐不篡改标签名
+        const raw = openAttrStyle ? block : `${openTagRaw}${block}`
         const parsed = parseBridgedToolCalls(raw, tools)
         if (parsed.calls.length > 0) {
           results.push(...parsed.calls)
@@ -1496,6 +1565,8 @@ export function createMidTextExtractor(tools) {
       inside = false
       dsml = false
       classic = false
+      openTagRaw = OPEN_TAG
+      openAttrStyle = false
       block = ""
       window = ""
       return leftover
