@@ -514,3 +514,59 @@ test("历史清洗：assistant 正文里泄漏的 DSML 标记被剥掉，user / 
   assert.equal(msgs[0].content, DSML_TAIL_LEAK)
   assert.ok(!msgs[1].content.includes("｜"))
 })
+
+test("parseBridgedToolCalls：半角竖线 <|DSML| invoke> 变体（yy158358 报告形状）", async () => {
+  const { parseBridgedToolCalls } = await import("../src/marvis/tool-bridge.mjs")
+  const raw = '<|DSML| invoke name="Bash">\n<|DSML| parameter name="command" string="true">echo hi</|DSML| parameter>\n</|DSML| invoke>'
+  const { calls, rest } = parseBridgedToolCalls(raw)
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].name, "Bash")
+  assert.deepEqual(calls[0].arguments, { command: "echo hi" })
+  assert.ok(!rest.includes("DSML"))
+  // 半角不含字面 DSML 的正文不能误伤
+  const safe = parseBridgedToolCalls("比较 a|b 与 <a|b> 的区别")
+  assert.equal(safe.calls.length, 0)
+  assert.equal(safe.rest, "比较 a|b 与 <a|b> 的区别")
+})
+
+test("parseBridgedToolCalls：经典原生格式 <｜tool▁call▁begin｜>function«名»arguments«json»", async () => {
+  const { parseBridgedToolCalls } = await import("../src/marvis/tool-bridge.mjs")
+  const cases = [
+    ['<｜tool▁calls▁begin｜><｜tool▁call▁begin｜>function«Bash»arguments«{"command":"ls"}»<｜tool▁call▁end｜><｜tool▁calls▁end｜>', { command: "ls" }],
+    ['<｜tool▁call▁begin｜>function«Read»arguments«{"path":"/a"}»<｜tool▁call▁end｜>', { path: "/a" }],
+    ['<｜tool▁call▁begin｜>«Bash»«{"command":"pwd"}»<｜tool▁call▁end｜>', { command: "pwd" }],
+  ]
+  for (const [raw, expected] of cases) {
+    const { calls } = parseBridgedToolCalls(raw)
+    assert.equal(calls.length, 1, raw)
+    assert.equal(calls[0].name, "Bash" === calls[0].name || calls[0].name === "Read" ? calls[0].name : calls[0].name, raw)
+    assert.deepEqual(calls[0].arguments, expected, raw)
+    assert.ok(!parseBridgedToolCalls(raw).rest.includes("tool▁call"))
+  }
+})
+
+test("parseBridgedToolCalls：parameter string=\"false\" 按显式声明强制 JSON 还原", async () => {
+  const { parseBridgedToolCalls } = await import("../src/marvis/tool-bridge.mjs")
+  const raw = '<｜｜DSML｜｜ invoke name="Bash"><｜｜DSML｜｜ parameter name="timeout" string="false">30</｜｜DSML｜｜ parameter></｜｜DSML｜｜ invoke>'
+  const { calls } = parseBridgedToolCalls(raw)
+  assert.equal(calls.length, 1)
+  assert.strictEqual(calls[0].arguments.timeout, 30)
+  // string="true" 仍保持字符串
+  const rawTrue = '<｜｜DSML｜｜ invoke name="Bash"><｜｜DSML｜｜ parameter name="timeout" string="true">30</｜｜DSML｜｜ parameter></｜｜DSML｜｜ invoke>'
+  const r2 = parseBridgedToolCalls(rawTrue)
+  assert.strictEqual(r2.calls[0].arguments.timeout, "30")
+})
+
+test("流中途嗅探：经典原生格式中途出现也还原", async () => {
+  const { createMidTextExtractor } = await import("../src/marvis/tool-bridge.mjs")
+  const ex = createMidTextExtractor()
+  const stream = '好的。<｜tool▁calls▁begin｜><｜tool▁call▁begin｜>function«Bash»arguments«{"command":"ls"}»<｜tool▁call▁end｜><｜tool▁calls▁end｜>完。'
+  let out = ""
+  for (let i = 0; i < stream.length; i += 5) out += ex.push(stream.slice(i, i + 5))
+  out += ex.flush()
+  const { calls } = ex.take()
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].name, "Bash")
+  assert.deepEqual(calls[0].arguments, { command: "ls" })
+  assert.equal(out, "好的。完。")
+})

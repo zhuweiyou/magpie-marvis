@@ -311,10 +311,19 @@ export const DSML_MARK_RE = /<[^<>\n]*｜[^<>\n]*>/g
 /** 单次版本（无 g，便于 search/test） */
 const DSML_ONE_RE = /<[^<>\n]*｜[^<>\n]*>/
 
-/** DeepSeek 原生 invoke 块：<…｜… invoke name="X"> …参数… </…｜… invoke> */
-const DSML_INVOKE_RE = /<[^<>\n]*｜[^<>\n]* invoke name="([^"]+)">([\s\S]*?)<\/[^<>\n]*｜[^<>\n]* invoke>/g
+/** 竖线段：全角 ｜（U+FF5C，主流实拍）或半角 |（yy158358 0.4.9 报告的变体，<|DSML| invoke>） */
+const BAR = "[|｜]+"
+/** DeepSeek 原生 invoke 块：<…｜… invoke name="X"> …参数… </…｜… invoke>
+ *  半角竖线只认带字面 DSML 的标记（<|DSML| invoke …>），防止正文 <a|b> 被误伤 */
+const DSML_INVOKE_RE = new RegExp(
+  `<[^<>\\n]*(?:｜|\\|?DSML\\|?)[^<>\\n]* invoke name="([^"]+)">([\\s\\S]*?)<\\/[^<>\\n]*(?:｜|\\|?DSML\\|?)[^<>\\n]* invoke>`,
+  "g",
+)
 /** parameter 块：group2 = 属性串（string="true" 标记值类型为字符串），group3 = 参数值 */
-const DSML_PARAM_RE = /<[^<>\n]*｜[^<>\n]* parameter name="([^"]+)"([^>]*)>([\s\S]*?)<\/[^<>\n]*｜[^<>\n]* parameter>/g
+const DSML_PARAM_RE = new RegExp(
+  `<[^<>\\n]*(?:｜|\\|?DSML\\|?)[^<>\\n]* parameter name="([^"]+)"([^>]*)>([\\s\\S]*?)<\\/[^<>\\n]*(?:｜|\\|?DSML\\|?)[^<>\\n]* parameter>`,
+  "g",
+)
 
 /** 工具参数声明的类型表：工具名 → Map(参数名 → JSON Schema type) */
 function schemaTypeMap(tools) {
@@ -336,6 +345,15 @@ function schemaTypeMap(tools) {
 function coerceDsmlValue(raw, attrs, schemaType) {
   const s = String(raw).trim()
   if (/string\s*=\s*"true"/.test(attrs) || schemaType === "string") return s
+  // string="false"：模型显式声明值不是字符串——强制按 JSON 还原（yy158358 口径）
+  if (/string\s*=\s*"false"/.test(attrs)) {
+    try {
+      const v = JSON.parse(s)
+      return v && typeof v === "object" ? v : v
+    } catch {
+      /* 解析不了就当字符串 */
+    }
+  }
   if (schemaType === "number" || schemaType === "integer") {
     const n = Number(s)
     return s !== "" && Number.isFinite(n) ? n : s
@@ -355,6 +373,43 @@ function coerceDsmlValue(raw, attrs, schemaType) {
   return s
 }
 
+/** DeepSeek 经典原生格式：<｜tool▁calls▁begin｜><｜tool▁call▁begin｜>name«json»<｜tool▁call▁end｜>…
+ *  载荷不是 XML 而是 name 与 arguments 的 «…» 括段（'«' U+00AB / '»' U+00BB） */
+const DSML_CLASSIC_RE = /<｜tool▁call▁begin｜>\s*([^«»\n]*)\s*«([\s\S]*?)»\s*«?([\s\S]*?)<｜tool▁call▁end｜>/g
+
+/**
+ * 解析经典原生格式块；能解析的还原成 calls，块区域从正文剥掉。
+ * 训练格式（chat template 展开形状）：name 与 arguments 各占一个 «» 括段——
+ *   <｜tool▁call▁begin｜>function«Bash»arguments«{"command":"ls"}»<｜tool▁call▁end｜>
+ * 也兼容 name 直接写在开标记里 / 载荷只有一个 JSON 的简化形状。
+ */
+function parseDsmlClassic(text) {
+  if (!text || !text.includes("tool▁call")) return { calls: [], rest: text }
+  const calls = []
+  const rest = text.replace(DSML_CLASSIC_RE, (whole, namePart, firstName, tail) => {
+    let name = ""
+    let jsonPart = ""
+    // arguments«json» 是权威分界：从它切出 JSON；前面的 «» 段是工具名
+    const argsSplit = tail.match(/^\s*arguments\s*«([\s\S]*?)»\s*$/) || (firstName ? null : tail.match(/«([\s\S]*?)»\s*$/))
+    if (argsSplit) {
+      name = (firstName && firstName.trim()) || namePart.trim() || ""
+      jsonPart = argsSplit[1]
+    } else {
+      // 无 arguments 段：第一个 «» 段就是工具名，剩余（或第二个 «»）是 JSON
+      name = (firstName && firstName.trim()) || namePart.trim() || ""
+      jsonPart = tail.trim()
+      if (!jsonPart && firstName) jsonPart = ""
+    }
+    if (!name) return whole
+    jsonPart = jsonPart.replace(/^«/, "").replace(/»$/, "").trim()
+    const args = parseJsonLoose(jsonPart)
+    if (!args || typeof args !== "object" || Array.isArray(args)) return whole
+    calls.push({ name, arguments: args })
+    return ""
+  })
+  return { calls, rest }
+}
+
 /**
  * 解析模型吐出的 DeepSeek 原生（DSML）工具标记。
  *
@@ -366,11 +421,14 @@ function coerceDsmlValue(raw, attrs, schemaType) {
  */
 export function parseDsmlInvokes(text, tools) {
   const src = typeof text === "string" ? text : ""
-  if (!src || !src.includes("｜") || !src.includes("<")) return { calls: [], rest: src }
+  if (!src || !(src.includes("｜") || src.includes("<|")) || !src.includes("<")) return { calls: [], rest: src }
   const types = schemaTypeMap(tools)
+  // 经典原生格式（tool▁call begin/end + «» 载荷）先解析
+  const classic = parseDsmlClassic(src)
+  const calls = classic.calls
+  let base = classic.rest !== src ? classic.rest : src
   DSML_INVOKE_RE.lastIndex = 0
-  const calls = []
-  let rest = src.replace(DSML_INVOKE_RE, (whole, name, body) => {
+  let rest = base.replace(DSML_INVOKE_RE, (whole, name, body) => {
     const params = {}
     DSML_PARAM_RE.lastIndex = 0
     const toolName = name.trim()
@@ -482,7 +540,7 @@ export function parseBridgedToolCalls(text, tools) {
   // 模型以 <tool_call>{...} 开头却没用 </tool_call> 收尾（实测是换成了 DSML 闭尾）
   rest = extractUnclosedToolCalls(rest, calls)
   // 模型没按协议吐 <tool_call> 而是吐了原生 DSML 标记：一并识别还原
-  if (rest.includes("｜") && rest.includes("<")) {
+  if ((rest.includes("｜") || rest.includes("<|")) && rest.includes("<")) {
     const dsml = parseDsmlInvokes(rest, tools)
     calls.push(...dsml.calls)
     rest = dsml.rest
@@ -607,6 +665,7 @@ export function createMidTextExtractor(tools) {
   let window = "" // 嗅探窗口：攒着可能构成标记的字符
   let inside = false // 正在收集块内部（开标记已确认，还没见到闭合标记）
   let dsml = false // inside 时：当前块是 DSML invoke（整段交给 parseBridgedToolCalls）
+  let classic = false // inside 时：经典原生格式（«» 载荷），闭标记是 <｜tool▁call▁end｜>
   let block = "" // 块内部攒的内容（DSML 块含开标记本身）
   /** @type {Array<{name:string, arguments:object}>} 已完整闭合的块，按出现顺序累积 */
   const results = []
@@ -618,6 +677,7 @@ export function createMidTextExtractor(tools) {
     block = ""
     inside = false
     dsml = false
+    classic = false
     window = ""
   }
 
@@ -628,6 +688,7 @@ export function createMidTextExtractor(tools) {
     block = ""
     inside = false
     dsml = false
+    classic = false
     window = ""
     return parsed.rest
   }
@@ -636,6 +697,16 @@ export function createMidTextExtractor(tools) {
     // 块内部：全部吞掉，见到闭合标记就解析
     if (inside) {
       block += piece
+      if (classic) {
+        const close = block.search(/<｜tool▁call▁end｜>/)
+        if (close >= 0) {
+          const match = block.match(/<｜tool▁call▁end｜>/)[0]
+          const after = block.slice(close + match.length)
+          block = block.slice(0, close + match.length)
+          return closeDsmlBlock() + feed(after)
+        }
+        return ""
+      }
       if (dsml) {
         const close = block.search(DSML_BLOCK_CLOSE_RE)
         if (close >= 0) {
@@ -690,6 +761,32 @@ export function createMidTextExtractor(tools) {
           return out + feed(after)
         }
         return out
+      }
+
+      // 经典原生格式的开 / 闭标记（<｜tool▁call▁begin｜> / <｜tool▁call▁end｜>）
+      const openClassic = window.search(/<｜tool▁call▁begin｜>/)
+      if (openClassic >= 0) {
+        out += window.slice(0, openClassic)
+        inside = true
+        dsml = false
+        classic = true
+        block = window.slice(openClassic)
+        window = ""
+        const close = block.search(/<｜tool▁call▁end｜>/)
+        if (close >= 0) {
+          const match = block.match(/<｜tool▁call▁end｜>/)[0]
+          const after = block.slice(close + match.length)
+          block = block.slice(0, close + match.length)
+          return out + closeDsmlBlock() + feed(after)
+        }
+        return out
+      }
+      const closeClassic = window.search(/<｜tool▁calls▁end｜>/)
+      if (closeClassic >= 0 && !inside) {
+        // 孤立的 calls▁end / calls▁begin：吞掉
+        out += window.slice(0, closeClassic)
+        window = window.slice(closeClassic + "<｜tool▁calls▁end｜>".length)
+        continue
       }
 
       // 窗口里出现完整 DSML 标记
@@ -763,7 +860,12 @@ export function createMidTextExtractor(tools) {
     },
     flush() {
       let leftover = ""
-      if (inside && dsml) {
+      if (inside && classic) {
+        // 经典格式块没收完：能解析就还原，解析不了剥掉标记当正文
+        const parsed = parseBridgedToolCalls(block, tools)
+        results.push(...parsed.calls)
+        leftover = parsed.rest
+      } else if (inside && dsml) {
         // DSML 块没收完（没见到闭合标记）：整段尝试解析，解析不了就剥掉标记当正文
         const parsed = parseBridgedToolCalls(block, tools)
         results.push(...parsed.calls)
@@ -782,6 +884,7 @@ export function createMidTextExtractor(tools) {
       leftover += window
       inside = false
       dsml = false
+      classic = false
       block = ""
       window = ""
       return leftover
