@@ -82,7 +82,7 @@ function scanToolOpenTag(src, lt) {
         // 形状 A：arguments="{\"command\":\"ls\"}" —— 值是转义过的 JSON 字符串
         // 先 unescape 再宽松解析；能成对象就用
         const unescaped = unescapeAttrValue(rawQuoted)
-        const parsedUnescaped = parseJsonLoose(unescaped)
+        const parsedUnescaped = parseJsonNormalized(unescaped)
         if (parsedUnescaped && typeof parsedUnescaped === "object" && !Array.isArray(parsedUnescaped)) {
           attrs.push([attr, unescaped])
           attr = ""
@@ -391,24 +391,96 @@ export function buildBridgeBody(json) {
 
 /**
  * JSON.parse 的容错版：字符串字面量内部的**裸控制字符**（换行 / 回车 / 制表符）自动补转义，
- * **非法转义**（如 `\``、`\{`）丢反斜杠保留字符本身。
+ * 非法转义按语义保真处理（见下）。
  *
  * 实测（2027-01-01，本会话自己就撞上了）：模型输出多行命令（heredoc / 多行脚本）时，
  * arguments 字符串里的换行经常不转义——严格 JSON.parse 直接失败，整块 <tool_call>
  * 被当正文透出，工具调用丢失。逐字符扫描、只在字符串上下文里补转义，
  * 字符串外面的换行（格式化空白）不受影响。
  *
- * 非法转义同样是实拍（2027-01-01）：模型写 `String.raw\`{...}\``（JS 模板串反引号被
- * 转义），`\`` 不是合法 JSON 转义，严格解析报 Bad escaped character。丢反斜杠得到
- * `String.raw`{...}``，正是原意。
+ * 非法转义同样是实拍（2027-01-01）：
+ *   · `String.raw\`{...}\``（JS 模板串反引号被转义）→ `\`` 丢反斜杠得到原意
+ *     `String.raw`{...}``；
+ *   · Windows 路径 `E:\dev\miniconda3\python.exe`、jq 插值 `\(.event)` → 反斜杠本身
+ *     有语义，必须保留（早先一律丢反斜杠，把路径吃成 `E:devminiconda3python.exe`）。
  */
-function parseJsonLoose(text) {
-  try {
-    return JSON.parse(text)
-  } catch {
-    /* 往下修复 */
+/**
+ * 去掉对象 / 数组闭合前的尾逗号（字符串内的逗号不动）。
+ * 模型常见错误：`{"command":"echo hi",}`。
+ */
+function stripTrailingCommas(src) {
+  let out = ""
+  let inStr = false
+  let esc = false
+  for (let i = 0; i < src.length; i += 1) {
+    const ch = src[i]
+    if (inStr) {
+      out += ch
+      if (esc) esc = false
+      else if (ch === "\\") esc = true
+      else if (ch === '"') inStr = false
+      continue
+    }
+    if (ch === '"') {
+      inStr = true
+      out += ch
+      continue
+    }
+    if (ch === ",") {
+      let j = i + 1
+      while (j < src.length && /\s/.test(src[j])) j += 1
+      if (src[j] === "}" || src[j] === "]") continue
+    }
+    out += ch
   }
-  const src = String(text)
+  return out
+}
+
+/**
+ * 把字符串字面量里的裸引号转成 \"。
+ * 看引号后面第一个非空白字符判断它是不是真的结束：`,"}]:` 或 EOF 才算结束，
+ * 其余视为字符串内容（2027-01-01 实拍：`"command":"echo "hi" a"`）。
+ */
+function escapeStrayQuotes(src) {
+  let out = ""
+  let inStr = false
+  let esc = false
+  for (let i = 0; i < src.length; i += 1) {
+    const ch = src[i]
+    if (!inStr) {
+      if (ch === '"') inStr = true
+      out += ch
+      continue
+    }
+    if (esc) {
+      esc = false
+      out += ch
+      continue
+    }
+    if (ch === "\\") {
+      esc = true
+      out += ch
+      continue
+    }
+    if (ch === '"') {
+      let j = i + 1
+      while (j < src.length && /\s/.test(src[j])) j += 1
+      const next = src[j]
+      if (next === undefined || next === "," || next === "}" || next === "]" || next === ":") {
+        inStr = false
+        out += ch
+      } else {
+        out += '\\"'
+      }
+      continue
+    }
+    out += ch
+  }
+  return out
+}
+
+/** 逐字符归一 JSON 文本：裸控制字符补转义、非法转义保真；不判合法性，调用方自行 JSON.parse */
+function normalizeJsonText(src) {
   let out = ""
   let inStr = false
   let esc = false
@@ -422,9 +494,12 @@ function parseJsonLoose(text) {
       }
       if (ch === "\\") {
         const nx = src[i + 1]
-        // 非法转义（\` \{ 等）：丢反斜杠，保留字符本身
-        if (nx !== undefined && !'"\\/bfnrtu'.includes(nx)) {
-          out += nx
+        // 非法转义：反引号沿用旧口径丢反斜杠；其余（\d、\p、\( 等）反斜杠有语义 → 保留。
+        // \u 后不是 4 位十六进制（如 Windows 路径 C:\users）也算非法转义。
+        const isUnicode = nx === "u" && /^[0-9a-fA-F]{4}$/.test(src.slice(i + 2, i + 6))
+        if (nx !== undefined && !'"\\/bfnrt'.includes(nx) && !isUnicode) {
+          if (nx === "`") out += nx
+          else out += "\\\\" + nx
           i += 1
           continue
         }
@@ -455,11 +530,60 @@ function parseJsonLoose(text) {
     if (ch === '"') inStr = true
     out += ch
   }
+  return out
+}
+
+/**
+ * 旧口径的容错解析：严格 JSON 不行就只做转义归一（不补括号 / 尾逗号 / 引号）。
+ * 给「探测这是不是一个合法 JSON 对象」的调用方用——不能让 `{` 被补成 `{}` 蒙混过关。
+ */
+function parseJsonNormalized(text) {
   try {
-    return JSON.parse(out)
+    return JSON.parse(text)
+  } catch {
+    /* 往下修复 */
+  }
+  try {
+    return JSON.parse(normalizeJsonText(String(text)))
   } catch {
     return null
   }
+}
+
+function parseJsonLoose(text) {
+  try {
+    return JSON.parse(text)
+  } catch {
+    /* 往下修复 */
+  }
+  const out = normalizeJsonText(String(text))
+  try {
+    return JSON.parse(out)
+  } catch {
+    /* 再试修复组合 */
+  }
+  // 规范转义后仍不合法：再试几种常见修复组合（补全截断括号 / 尾逗号 / 字符串内裸引号）
+  const noTrailing = stripTrailingCommas(out)
+  const completed = completeTruncatedJsonObject(out)
+  const quoted = escapeStrayQuotes(noTrailing)
+  const quotedCompleted = completeTruncatedJsonObject(quoted)
+  const candidates = [
+    out,
+    noTrailing,
+    completed,
+    stripTrailingCommas(completed),
+    quoted,
+    quotedCompleted,
+    stripTrailingCommas(quotedCompleted),
+  ]
+  for (const candidate of candidates) {
+    try {
+      return JSON.parse(candidate)
+    } catch {
+      /* 试下一个修复组合 */
+    }
+  }
+  return null
 }
 
 /** 外壳上不算参数的保留键（工具名 / 包装键） */
@@ -773,9 +897,52 @@ function extractToolBlocks(src, calls) {
 }
 
 /**
+ * 补全被截断的 JSON 对象（2027-01-01 实拍：<tool_call>{"name":"Bash","arguments":{…}
+ * 写到 arguments 对象闭合就断了，最外层 `}` 缺失、字符串没收尾、也没有 </tool_call>）。
+ *
+ * 逐字符扫出未闭合的字符串与括号栈：字符串没收尾补 `"`，括号栈按逆序补 `}` / `]`。
+ * 只在原文本尾部追加，不改动已有内容。
+ */
+function completeTruncatedJsonObject(src) {
+  const stack = []
+  let inStr = false
+  let esc = false
+  for (let i = 0; i < src.length; i += 1) {
+    const ch = src[i]
+    if (inStr) {
+      if (esc) {
+        esc = false
+        continue
+      }
+      if (ch === "\\") {
+        esc = true
+        continue
+      }
+      if (ch === '"') inStr = false
+      continue
+    }
+    if (ch === '"') inStr = true
+    else if (ch === "{" || ch === "[") stack.push(ch)
+    else if (ch === "}" || ch === "]") stack.pop()
+  }
+  let out = src
+  if (inStr) {
+    // 结尾悬空的反斜杠：补成字面反斜杠，否则会把补的引号转义掉
+    if (esc) out += "\\"
+    out += '"'
+  }
+  for (let i = stack.length - 1; i >= 0; i -= 1) out += stack[i] === "{" ? "}" : "]"
+  return out
+}
+
+/**
  * 未闭合的 <tool_call> 块：模型按协议以 <tool_call>{"name":… 开头，却没用 </tool_call>
  * 收尾（2027-01-01 实拍：改用 DeepSeek 原生 DSML 标记收尾，没有任何闭合标签）。
  * 从开标签后做括号配对取出 JSON 对象，能解析成调用就还原；否则原样保留当正文。
+ *
+ * 2027-01-01 追加实拍：模型写到 arguments 对象闭合就断了（缺最外层 `}`、无闭合标签），
+ * 括号配对失败 → 整块透成正文（tool_call 丢失）。这里对没闭合的 JSON 做尾部补全再试，
+ * 能解析就还原到文本结尾。
  */
 function extractUnclosedToolCalls(src, calls) {
   if (!/<tool_call/i.test(src)) return src
@@ -804,13 +971,13 @@ function extractUnclosedToolCalls(src, calls) {
     }
     if (src[p] !== "{") continue
     const end = scanJsonObjectEnd(src, p)
-    if (end < 0) continue
-    const call = parseCallPayload(src.slice(p, end))
+    const truncated = end < 0
+    const call = parseCallPayload(truncated ? completeTruncatedJsonObject(src.slice(p)) : src.slice(p, end))
     if (!call) continue
     out += src.slice(last, lt)
     calls.push(call)
-    last = end
-    openRe.lastIndex = end
+    last = truncated ? src.length : end
+    openRe.lastIndex = last
   }
   if (last === 0) return src
   return out + src.slice(last)

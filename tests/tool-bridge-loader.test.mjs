@@ -895,3 +895,113 @@ test("parseBridgedToolCalls：属性式属性值内含闭合标签字面量不�
   assert.equal(calls[0].arguments.command, `grep '${CLOSE_TAG_TEXT}' f`)
   assert.equal(rest, "")
 })
+
+// 2027-01-01 实拍（已脱敏）：模型写到 arguments 对象闭合就断了——缺最外层 `}`，
+// 也没有 </tool_call>。原样透成正文，工具调用丢失。
+const TRUNCATED_JSON_LEAK =
+  `<tool_call>{"name":"Bash","arguments":{"command":"cd /demo/proj && echo '=== timeline ===' && gh api repos/demo/proj/issues/1/timeline --jq '.[] | \\"\\\\(.event)\\\\t\\\\(.actor.login // \\"\\")\\"'","description":"查看 issue 时间线"}`
+const TRUNCATED_LEAK_ARGS = {
+  command: `cd /demo/proj && echo '=== timeline ===' && gh api repos/demo/proj/issues/1/timeline --jq '.[] | "\\(.event)\\t\\(.actor.login // "")"'`,
+  description: "查看 issue 时间线",
+}
+
+test("parseBridgedToolCalls：未闭合 <tool_call> 的 JSON 缺最外层 }（截断，脱敏实拍）", async () => {
+  const { parseBridgedToolCalls } = await import("../src/marvis/tool-bridge.mjs")
+  const { calls, rest } = parseBridgedToolCalls(TRUNCATED_JSON_LEAK)
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].name, "Bash")
+  assert.deepEqual(calls[0].arguments, TRUNCATED_LEAK_ARGS)
+  assert.equal(rest, "")
+})
+
+test("流式：未闭合 <tool_call> 的 JSON 缺最外层 }（截断，脱敏实拍）流尾还原", async () => {
+  const { createMidTextExtractor } = await import("../src/marvis/tool-bridge.mjs")
+  for (const step of [1, 7]) {
+    const ex = createMidTextExtractor()
+    let out = ""
+    for (let i = 0; i < TRUNCATED_JSON_LEAK.length; i += step) out += ex.push(TRUNCATED_JSON_LEAK.slice(i, i + step))
+    out += ex.flush()
+    const { calls } = ex.take()
+    assert.equal(calls.length, 1, `step=${step}`)
+    assert.equal(calls[0].name, "Bash", `step=${step}`)
+    assert.deepEqual(calls[0].arguments, TRUNCATED_LEAK_ARGS, `step=${step}`)
+    assert.equal(out, "", `step=${step}`)
+  }
+})
+
+test("非流式桥接响应：<tool_call> JSON 缺最外层 }（截断，脱敏实拍）仍还原成标准 tool_calls", async () => {
+  const upstream = {
+    id: "chatcmpl-x",
+    object: "chat.completion",
+    model: "deepseek-v4.1-flash-external",
+    choices: [{
+      index: 0,
+      finish_reason: "stop",
+      message: { role: "assistant", content: TRUNCATED_JSON_LEAK },
+    }],
+  }
+  await withHarness(
+    () => new Response(JSON.stringify(upstream), { status: 200, headers: { "content-type": "application/json" } }),
+    async ({ response }) => {
+      assert.equal(response.status, 200)
+      const parsed = await response.json()
+      const msg = parsed.choices[0].message
+      assert.equal(parsed.choices[0].finish_reason, "tool_calls")
+      assert.equal(msg.tool_calls?.[0]?.function.name, "Bash")
+      assert.deepEqual(JSON.parse(msg.tool_calls[0].function.arguments), TRUNCATED_LEAK_ARGS)
+      assert.ok(!String(msg.content ?? "").includes("<tool_call>"), "正文不应残留 <tool_call>")
+    },
+    leakToolsBody,
+  )
+})
+
+test("parseBridgedToolCalls：Windows 路径的反斜杠保真（脱敏实拍）", async () => {
+  const { parseBridgedToolCalls } = await import("../src/marvis/tool-bridge.mjs")
+  // 模型在 JSON 字符串里直接写单反斜杠（\d、\p 不是合法 JSON 转义）
+  const raw = `<tool_call>{"name":"pwsh","arguments":{"command":"& 'E:\\dev\\miniconda3\\python.exe' '工具\\wx_cli.py' --help","description":"查看子命令"}}</tool_call>`
+  const { calls, rest } = parseBridgedToolCalls(raw)
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].name, "pwsh")
+  assert.equal(calls[0].arguments.command, "& 'E:\\dev\\miniconda3\\python.exe' '工具\\wx_cli.py' --help")
+  assert.equal(rest, "")
+})
+
+test("parseBridgedToolCalls：jq 的 \\(…) 插值反斜杠保真（脱敏）", async () => {
+  const { parseBridgedToolCalls } = await import("../src/marvis/tool-bridge.mjs")
+  const raw = `<tool_call>{"name":"Bash","arguments":{"command":"jq '.[] | \\(.event)' f"}}</tool_call>`
+  const { calls, rest } = parseBridgedToolCalls(raw)
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].arguments.command, "jq '.[] | \\(.event)' f")
+  assert.equal(rest, "")
+})
+
+test("parseBridgedToolCalls：JSON 缺括号 / 尾逗号 / 裸引号也不再透成正文（脱敏）", async () => {
+  const { parseBridgedToolCalls } = await import("../src/marvis/tool-bridge.mjs")
+  const cases = [
+    // 有 </tool_call> 但 JSON 缺最外层 }
+    [`<tool_call>{"name":"Bash","arguments":{"command":"echo hi"}</tool_call>`, "echo hi"],
+    // 尾逗号
+    [`<tool_call>{"name":"Bash","arguments":{"command":"echo hi",}}</tool_call>`, "echo hi"],
+    // 字符串内裸引号
+    [`<tool_call>{"name":"Bash","arguments":{"command":"echo "hi" a"}}</tool_call>`, 'echo "hi" a'],
+    // 未闭合块 + 裸引号
+    [`<tool_call>{"name":"Bash","arguments":{"command":"echo "hi""}}`, 'echo "hi"'],
+  ]
+  for (const [src, expected] of cases) {
+    const { calls, rest } = parseBridgedToolCalls(src)
+    assert.equal(calls.length, 1, src)
+    assert.equal(calls[0].name, "Bash", src)
+    assert.equal(calls[0].arguments.command, expected, src)
+    assert.equal(rest, "", src)
+  }
+})
+
+test("parseBridgedToolCalls：Windows 路径的 \\u 非法 Unicode 转义也保真（脱敏）", async () => {
+  const { parseBridgedToolCalls } = await import("../src/marvis/tool-bridge.mjs")
+  // \u 后面不是 4 位十六进制，JSON 严格解析失败；不能当合法 Unicode 转义吞掉
+  const raw = `<tool_call>{"name":"pwsh","arguments":{"command":"type C:\\users\\demo\\a.txt"}}</tool_call>`
+  const { calls, rest } = parseBridgedToolCalls(raw)
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].arguments.command, "type C:\\users\\demo\\a.txt")
+  assert.equal(rest, "")
+})
