@@ -1005,3 +1005,115 @@ test("parseBridgedToolCalls：Windows 路径的 \\u 非法 Unicode 转义也保�
   assert.equal(calls[0].arguments.command, "type C:\\users\\demo\\a.txt")
   assert.equal(rest, "")
 })
+
+test("parseBridgedToolCalls & 流式：变体孤立闭合标签（</task_call> / </task_progress> 等）剥离且不误伤 HTML", async () => {
+  const { parseBridgedToolCalls, createMidTextExtractor } = await import("../src/marvis/tool-bridge.mjs")
+  const tags = [
+    "</task_call>",
+    "</task_progress>",
+    "</call_call>",
+    "</tool calls>",
+    "</tool_calls>",
+    "</_call>",
+    "</call>",
+    "</calls>",
+    "</tool_call >",
+    "</tool_oll_call>",
+  ]
+  for (const tag of tags) {
+    const raw = `执行完成。\n${tag}\n后续正文。`
+    const { calls, rest } = parseBridgedToolCalls(raw)
+    assert.equal(calls.length, 0, tag)
+    assert.ok(!rest.includes(tag), `parseBridgedToolCalls 不应残留 ${tag}`)
+    assert.match(rest, /执行完成/, tag)
+    assert.match(rest, /后续正文/, tag)
+    for (const step of [1, 3, 7]) {
+      const ex = createMidTextExtractor()
+      let out = ""
+      for (let i = 0; i < raw.length; i += step) out += ex.push(raw.slice(i, i + step))
+      out += ex.flush()
+      assert.ok(!out.includes(tag), `流式 step=${step} 不应残留 ${tag}`)
+      assert.equal(ex.take().calls.length, 0, `${tag} step=${step}`)
+    }
+  }
+  for (const html of ["<div>demo</div>", "<tooltip>提示</tooltip>", "<p>正文</p></button></dialog></body></html>"]) {
+    const { calls, rest } = parseBridgedToolCalls(html)
+    assert.equal(calls.length, 0, html)
+    assert.equal(rest, html, html)
+    const ex = createMidTextExtractor()
+    let out = ""
+    for (let i = 0; i < html.length; i += 2) out += ex.push(html.slice(i, i + 2))
+    out += ex.flush()
+    assert.equal(out, html, html)
+  }
+})
+
+test("parseBridgedToolCalls & 流式：开标签拼写抖动（<tool_oll_call>，脱敏实拍）还原且不透正文", async () => {
+  const { parseBridgedToolCalls, createMidTextExtractor } = await import("../src/marvis/tool-bridge.mjs")
+  const raw = `<tool_oll_call>{"name":"Bash","arguments":{"command":"cd "C:/demo/runs/repro\\" && node -e "\\nconst fs=require('fs');\\nconsole.log('patched')\\n" && node history.mjs 2>&1 | sed 's/[^ -~]/#/g'","description":"Scope the check"}}`
+  const { calls, rest } = parseBridgedToolCalls(raw)
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].name, "Bash")
+  assert.equal(calls[0].arguments.description, "Scope the check")
+  assert.equal(rest, "")
+
+  const midSrc = `好的，我来执行。\n${raw}`
+  for (const step of [1, 3, 7]) {
+    const ex = createMidTextExtractor()
+    let out = ""
+    for (let i = 0; i < midSrc.length; i += step) out += ex.push(midSrc.slice(i, i + step))
+    out += ex.flush()
+    const taken = ex.take().calls
+    assert.equal(taken.length, 1, `step=${step}`)
+    assert.equal(taken[0].name, "Bash", `step=${step}`)
+    assert.equal(out, "好的，我来执行。\n", `step=${step}`)
+  }
+})
+
+test("parseBridgedToolCalls & 流式：奇数裸引号 / 紧跟逗号冒号的裸引号不导致闭合标签失步（脱敏实拍）", async () => {
+  const { parseBridgedToolCalls, createMidTextExtractor } = await import("../src/marvis/tool-bridge.mjs")
+  const cases = [
+    `<tool_call>{"name":"Bash","arguments":{"command":"cd \\"C:/demo/proj" && git status","description":"inspect"}}</tool_call>`,
+    `<tool_call>{"name":"Bash","arguments":{"command":"echo "hi", echo "bye"","description":"comma"}}</tool_call>`,
+    `<tool_call>{"name":"Bash","arguments":{"command":"grep "foo": bar","description":"colon"}}</tool_call>`,
+    `<tool_call>{"name":"Bash","arguments":{"command":"cd "C:/demo/proj\\" && echo "=== branch ==="","description":"variant-close"}}</task_call>`,
+  ]
+  for (const raw of cases) {
+    const { calls, rest } = parseBridgedToolCalls(raw)
+    assert.equal(calls.length, 1, raw)
+    assert.equal(calls[0].name, "Bash", raw)
+    assert.equal(rest, "", raw)
+    for (const step of [1, 5]) {
+      const ex = createMidTextExtractor()
+      let out = ""
+      for (let i = 0; i < raw.length; i += step) out += ex.push(raw.slice(i, i + step))
+      out += ex.flush()
+      assert.equal(ex.take().calls.length, 1, `${raw} step=${step}`)
+      assert.equal(out, "", `${raw} step=${step}`)
+    }
+  }
+})
+
+test("parseBridgedToolCalls & 流式：<tool_call> JSON 中途切 DSML parameter 混合形态（脱敏实拍）", async () => {
+  const { parseBridgedToolCalls, createMidTextExtractor } = await import("../src/marvis/tool-bridge.mjs")
+  const hybrid = `<tool_call>{"name":"Bash</｜ ｜DSML｜ ｜parameter> <｜ ｜DSML｜ ｜parameter name="arguments" string="true">{"command":"cd /demo/proj && grep -n "_RETAIN_SECONDS\\|retain\\|Path(" server_py/media.py | head -20; echo '=== 保存路径 ==='; grep -n "def .*save\\|mkdir" server_py/media.py | head -12","description":"找配图落盘路径"}</｜ ｜DSML｜ ｜parameter> </｜ ｜DSML｜ ｜invoke> </｜ ｜DSML｜ ｜calls>`
+  const { calls, rest } = parseBridgedToolCalls(hybrid)
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].name, "Bash")
+  assert.equal(calls[0].arguments.description, "找配图落盘路径")
+  assert.ok(calls[0].arguments.command.includes("_RETAIN_SECONDS\\|retain\\|Path("))
+  assert.equal(rest, "")
+
+  const midSrc = `我查一下路径。\n${hybrid}`
+  for (const step of [1, 5, 11]) {
+    const ex = createMidTextExtractor()
+    let out = ""
+    for (let i = 0; i < midSrc.length; i += step) out += ex.push(midSrc.slice(i, i + step))
+    out += ex.flush()
+    const taken = ex.take().calls
+    assert.equal(taken.length, 1, `step=${step}`)
+    assert.equal(taken[0].name, "Bash", `step=${step}`)
+    assert.equal(taken[0].arguments.description, "找配图落盘路径", `step=${step}`)
+    assert.equal(out, "我查一下路径。\n", `step=${step}`)
+  }
+})

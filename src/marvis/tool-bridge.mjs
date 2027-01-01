@@ -16,6 +16,16 @@
 //
 // 非流式请求照常聚合后解析。
 
+/** 开标签名匹配：标准 <tool_call> 及模型 token 抖动变体（<tool_oll_call> / <tool_calls> / <task_call>） */
+const TOOL_OPEN_HEAD_RE = /<(?:tool[a-z_]{0,12}calls?|task_call)(?=[\s>])/gi
+const TOOL_OPEN_AT_START_RE = /^<(?:tool[a-z_]{0,12}calls?|task_call)(?=[\s>])/i
+
+/** 闭合标签名匹配：标准 </tool_call> 及模型幻觉/抖动闭合变体，不误伤常规 HTML 标签 */
+const TOOL_CLOSE_TAG_BODY = "(?:tool[a-z\\s_-]{0,12}calls?|task[\\s_-]*(?:call|progress)|call[\\s_-]*call|_?calls?)"
+const TOOL_CLOSE_AT_START_RE = new RegExp(`^<\\/${TOOL_CLOSE_TAG_BODY}\\s*>`, "i")
+const TOOL_CLOSE_ONE_RE = new RegExp(`<\\/${TOOL_CLOSE_TAG_BODY}\\s*>`, "i")
+const TOOL_CLOSE_ALL_RE = new RegExp(`<\\/${TOOL_CLOSE_TAG_BODY}\\s*>`, "gi")
+
 /** 属性名命中这些键时，属性值按裸 JSON 处理（模型常把参数 JSON 塞进属性且不转义引号） */
 const ARG_ATTR_KEYS = new Set(["arguments", "args", "input", "parameters"])
 
@@ -42,9 +52,11 @@ function unescapeAttrValue(raw) {
  * @returns {{ end: number, attrs: Array<[string, string]> } | null} end = 收尾 '>' 下标
  */
 function scanToolOpenTag(src, lt) {
+  const headMatch = TOOL_OPEN_AT_START_RE.exec(src.slice(lt, lt + 28))
+  if (!headMatch) return null
   const attrs = []
   let attr = ""
-  let i = lt + "<tool_call".length
+  let i = lt + headMatch[0].length
   while (i < src.length) {
     const ch = src[i]
     if (ch === ">") return { end: i, attrs }
@@ -141,8 +153,8 @@ function parseAttributeToolCall(src, lt) {
   return { name: name.trim(), arguments: args }
 }
 
-/** 孤立闭合标签：正文里没有配对开标签的 </tool_call>（2027-01-01 实拍透成正文） */
-const ORPHAN_CLOSE_RE = /<\/tool_call>\s*/gi
+/** 孤立闭合标签：正文里没有配对开标签的 </tool_call> 及变体闭合标签（2027-01-01 实拍透成正文） */
+const ORPHAN_CLOSE_RE = new RegExp(`<\\/${TOOL_CLOSE_TAG_BODY}\\s*>\\s*`, "gi")
 
 /** 统一取工具定义（兼容 { type, function } 与 Anthropic 扁平 { name, input_schema }） */
 export function toolDef(tool) {
@@ -445,10 +457,17 @@ function escapeStrayQuotes(src) {
   let out = ""
   let inStr = false
   let esc = false
+  let strAfterColon = false
+  let lastToken = ""
   for (let i = 0; i < src.length; i += 1) {
     const ch = src[i]
     if (!inStr) {
-      if (ch === '"') inStr = true
+      if (ch === '"') {
+        inStr = true
+        strAfterColon = lastToken === ":"
+      } else if (!/\s/.test(ch)) {
+        lastToken = ch
+      }
       out += ch
       continue
     }
@@ -466,8 +485,22 @@ function escapeStrayQuotes(src) {
       let j = i + 1
       while (j < src.length && /\s/.test(src[j])) j += 1
       const next = src[j]
-      if (next === undefined || next === "," || next === "}" || next === "]" || next === ":") {
+      let closes = false
+      if (next === undefined || next === "}" || next === "]") {
+        closes = true
+      } else if (next === ":") {
+        // 值字符串内部的 `":`（如 grep "foo": bar）不是键收尾
+        closes = !strAfterColon
+      } else if (next === ",") {
+        // 逗号后面必须像合法 JSON token（下一个键 / 值 / 闭合括号），排除命令里的 `"hi", echo`
+        let k = j + 1
+        while (k < src.length && /\s/.test(src[k])) k += 1
+        const afterComma = src.slice(k, k + 8)
+        closes = /^(?:["{\[\]-]|true\b|false\b|null\b|[0-9]|[}\]])/.test(afterComma)
+      }
+      if (closes) {
         inStr = false
+        lastToken = '"'
         out += ch
       } else {
         out += '\\"'
@@ -563,10 +596,14 @@ function parseJsonLoose(text) {
     /* 再试修复组合 */
   }
   // 规范转义后仍不合法：再试几种常见修复组合（补全截断括号 / 尾逗号 / 字符串内裸引号）
+  // ⚠ 先去尾逗号 + 转义裸引号再做 normalizeJsonText：若裸引号内部夹带非法转义（如 grep "_A\|B"），
+  //   第一次 normalizeJsonText 会因裸引号错位跳过该段，重跑一次即可保真还原。
   const noTrailing = stripTrailingCommas(out)
   const completed = completeTruncatedJsonObject(out)
   const quoted = escapeStrayQuotes(noTrailing)
   const quotedCompleted = completeTruncatedJsonObject(quoted)
+  const quotedNorm = normalizeJsonText(escapeStrayQuotes(stripTrailingCommas(String(text))))
+  const quotedNormCompleted = completeTruncatedJsonObject(quotedNorm)
   const candidates = [
     out,
     noTrailing,
@@ -575,6 +612,9 @@ function parseJsonLoose(text) {
     quoted,
     quotedCompleted,
     stripTrailingCommas(quotedCompleted),
+    quotedNorm,
+    quotedNormCompleted,
+    stripTrailingCommas(quotedNormCompleted),
   ]
   for (const candidate of candidates) {
     try {
@@ -630,14 +670,15 @@ const DSML_ONE_RE = /<[^<>\n]*｜[^<>\n]*>/
 /** 竖线段：全角 ｜（U+FF5C，主流实拍）或半角 |（yy158358 0.4.9 报告的变体，<|DSML| invoke>） */
 const BAR = "[|｜]+"
 /** DeepSeek 原生 invoke 块：<…｜… invoke name="X"> …参数… </…｜… invoke>
- *  半角竖线只认带字面 DSML 的标记（<|DSML| invoke …>），防止正文 <a|b> 被误伤 */
+ *  半角竖线只认带字面 DSML 的标记（<|DSML| invoke …>），防止正文 <a|b> 被误伤；
+ *  竖线与关键字之间允许无空格（如 <｜ ｜DSML｜ ｜invoke …>） */
 const DSML_INVOKE_RE = new RegExp(
-  `<[^<>\\n]*(?:｜|\\|?DSML\\|?)[^<>\\n]* invoke name="([^"]+)">([\\s\\S]*?)<\\/[^<>\\n]*(?:｜|\\|?DSML\\|?)[^<>\\n]* invoke>`,
+  `<[^<>\\n]*(?:｜|\\|?DSML\\|?)[^<>\\n]*\\s*\\binvoke name="([^"]+)">([\\s\\S]*?)<\\/[^<>\\n]*(?:｜|\\|?DSML\\|?)[^<>\\n]*\\s*\\binvoke\\s*>`,
   "g",
 )
 /** parameter 块：group2 = 属性串（string="true" 标记值类型为字符串），group3 = 参数值 */
 const DSML_PARAM_RE = new RegExp(
-  `<[^<>\\n]*(?:｜|\\|?DSML\\|?)[^<>\\n]* parameter name="([^"]+)"([^>]*)>([\\s\\S]*?)<\\/[^<>\\n]*(?:｜|\\|?DSML\\|?)[^<>\\n]* parameter>`,
+  `<[^<>\\n]*(?:｜|\\|?DSML\\|?)[^<>\\n]*\\s*\\bparameter name="([^"]+)"([^>]*)>([\\s\\S]*?)<\\/[^<>\\n]*(?:｜|\\|?DSML\\|?)[^<>\\n]*\\s*\\bparameter\\s*>`,
   "g",
 )
 
@@ -761,7 +802,7 @@ export function parseDsmlInvokes(text, tools) {
   // 开标签被 <tool_call>{JSON} 顶替时 invoke 块整体匹配不上，但 parameter 块仍携带
   // 同一调用的其余参数（2027-01-01 实拍：description 透成正文）。有调用可归属时并进去。
   // ⚠ 必须在 DSML_MARK_RE 之前：标记剥掉后值就成了普通正文，归属信息丢失。
-  const orphanParam = /<[^<>\n]*(?:｜|\|?DSML\|?)[^<>\n]* parameter name="([^"]+)"([^>]*)>([\s\S]*?)<\/[^<>\n]*(?:｜|\|?DSML\|?)[^<>\n]* parameter>/g
+  const orphanParam = /<[^<>\n]*(?:｜|\|?DSML\|?)[^<>\n]*\s*\bparameter name="([^"]+)"([^>]*)>([\s\S]*?)<\/[^<>\n]*(?:｜|\|?DSML\|?)[^<>\n]*\s*\bparameter\s*>/g
   orphanParam.lastIndex = 0
   rest = rest.replace(orphanParam, (whole, paramName, attrs, value) => {
     // 只在恰好一个可归属调用时合并，避免归错对象
@@ -823,7 +864,7 @@ function scanJsonObjectEnd(src, openBrace) {
 function findToolCloseTag(src, from) {
   let p = from
   // 块里含属性式开标签本身（流式 attrStyle 块）：先跳过开标签
-  if (src[p] === "<" && /^<tool_call(?=[\s>])/i.test(src.slice(p, p + 11))) {
+  if (src[p] === "<" && TOOL_OPEN_AT_START_RE.test(src.slice(p, p + 28))) {
     const open = scanToolOpenTag(src, p)
     if (!open) return null
     p = open.end + 1
@@ -849,8 +890,24 @@ function findToolCloseTag(src, from) {
       continue
     }
     if (ch === "<") {
-      const m = /^<\/tool_call\s*>/i.exec(src.slice(i))
+      const m = TOOL_CLOSE_AT_START_RE.exec(src.slice(i))
       if (m) return { index: i, length: m[0].length }
+    }
+  }
+  // 兜底：若 JSON 字符串里出现奇数个未转义裸引号导致 inStr 失步，
+  // 回退查找位于最后一个 `}` 之后的闭合标签（不截断正常引号配对的字面量测试）
+  if (inStr) {
+    const tail = src.slice(p)
+    const nextOpen = tail.search(new RegExp(TOOL_OPEN_HEAD_RE.source, "i"))
+    const scope = nextOpen >= 0 ? tail.slice(0, nextOpen) : tail
+    const lastBrace = scope.lastIndexOf("}")
+    if (lastBrace >= 0) {
+      const afterBrace = scope.slice(lastBrace + 1)
+      TOOL_CLOSE_ALL_RE.lastIndex = 0
+      let lastMatch = null
+      let m
+      while ((m = TOOL_CLOSE_ALL_RE.exec(afterBrace)) !== null) lastMatch = m
+      if (lastMatch) return { index: p + lastBrace + 1 + lastMatch.index, length: lastMatch[0].length }
     }
   }
   return null
@@ -866,7 +923,7 @@ function findToolCloseTag(src, from) {
  * @returns {string} 去掉所有已解析块后的正文
  */
 function extractToolBlocks(src, calls) {
-  const openRe = /<tool_call(?=[\s>])/gi
+  const openRe = new RegExp(TOOL_OPEN_HEAD_RE.source, "gi")
   let out = ""
   let last = 0
   for (;;) {
@@ -944,9 +1001,70 @@ function completeTruncatedJsonObject(src) {
  * 括号配对失败 → 整块透成正文（tool_call 丢失）。这里对没闭合的 JSON 做尾部补全再试，
  * 能解析就还原到文本结尾。
  */
-function extractUnclosedToolCalls(src, calls) {
-  if (!/<tool_call/i.test(src)) return src
-  const openRe = /<tool_call(?=[\s>])/gi
+/**
+ * 混合形态兜底：模型以 `<tool_call>{"name":"Bash` 开头，中途切换到 DSML parameter 块
+ * （2027-01-01 实拍：`<tool_call>{"name":"Bash</｜ ｜DSML｜ ｜parameter> <｜ ｜DSML｜ ｜parameter name="arguments" string="true">{...}</｜ ｜DSML｜ ｜parameter> </｜ ｜DSML｜ ｜invoke> </｜ ｜DSML｜ ｜calls>`）。
+ */
+function extractHybridToolDsmlCall(src, p, tools) {
+  const tail = src.slice(p)
+  if (!(tail.includes("｜") || tail.includes("<|DSML|"))) return null
+  const nextOpen = tail.search(new RegExp(TOOL_OPEN_HEAD_RE.source, "i"))
+  const scope = nextOpen >= 0 ? tail.slice(0, nextOpen) : tail
+  const nameMatch = /^\{\s*"(?:name|tool_name|tool)"\s*:\s*"([^"<\n]+)"?\s*(?=<[^<>\n]*(?:｜|\|?DSML\|?))/.exec(scope)
+  if (!nameMatch) return null
+  const name = nameMatch[1].trim()
+  if (!name) return null
+  const types = schemaTypeMap(tools)
+  const args = {}
+  let lastEnd = nameMatch[0].length
+  let matchedParam = false
+  DSML_PARAM_RE.lastIndex = lastEnd
+  let pm
+  while ((pm = DSML_PARAM_RE.exec(scope)) !== null) {
+    matchedParam = true
+    const paramName = pm[1]
+    const attrs = pm[2]
+    const value = pm[3]
+    if (ARG_ATTR_KEYS.has(paramName)) {
+      const parsed = parseJsonLoose(value)
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        Object.assign(args, parsed)
+      } else {
+        args[paramName] = coerceDsmlValue(value, attrs, types.get(name)?.get(paramName) || "")
+      }
+    } else {
+      args[paramName] = coerceDsmlValue(value, attrs, types.get(name)?.get(paramName) || "")
+    }
+    lastEnd = pm.index + pm[0].length
+  }
+  if (!matchedParam) return null
+  // 吃掉紧随其后的 DSML / 闭合标签尾巴
+  let consumed = lastEnd
+  for (;;) {
+    const restScope = scope.slice(consumed)
+    const ws = /^\s+/.exec(restScope)
+    if (ws) {
+      consumed += ws[0].length
+      continue
+    }
+    const dsmlTail = /^<\/[^<>\n]*(?:｜|\|?DSML\|?)[^<>\n]*>/.exec(restScope)
+    if (dsmlTail) {
+      consumed += dsmlTail[0].length
+      continue
+    }
+    const closeTail = TOOL_CLOSE_AT_START_RE.exec(restScope)
+    if (closeTail) {
+      consumed += closeTail[0].length
+      continue
+    }
+    break
+  }
+  return { call: { name, arguments: args }, end: p + consumed }
+}
+
+function extractUnclosedToolCalls(src, calls, tools) {
+  if (!new RegExp(TOOL_OPEN_HEAD_RE.source, "i").test(src)) return src
+  const openRe = new RegExp(TOOL_OPEN_HEAD_RE.source, "gi")
   let out = ""
   let last = 0
   let m
@@ -956,10 +1074,10 @@ function extractUnclosedToolCalls(src, calls) {
     if (!open) continue
     const after = open.end + 1
     const tail = src.slice(after)
-    // 正常闭合块（后面先遇到 </tool_call> 而不是下一个 <tool_call>）不归这里管
+    // 正常闭合块（后面先遇到闭合标签而不是下一个开标签）不归这里管
     const close = findToolCloseTag(src, after)
     const closeIdx = close ? close.index - after : -1
-    const nextOpenIdx = tail.search(/<tool_call(?=[\s>])/i)
+    const nextOpenIdx = tail.search(new RegExp(TOOL_OPEN_HEAD_RE.source, "i"))
     if (closeIdx >= 0 && (nextOpenIdx < 0 || closeIdx < nextOpenIdx)) continue
     // 对象可以紧跟开标签，也可以隔空白 / ```json 围栏
     let p = after
@@ -972,11 +1090,25 @@ function extractUnclosedToolCalls(src, calls) {
     if (src[p] !== "{") continue
     const end = scanJsonObjectEnd(src, p)
     const truncated = end < 0
-    const call = parseCallPayload(truncated ? completeTruncatedJsonObject(src.slice(p)) : src.slice(p, end))
+    let candidateSlice = truncated ? src.slice(p) : src.slice(p, end)
+    let consumedEnd = truncated ? src.length : end
+    if (truncated) {
+      // 剥掉截断片段末尾可能附带的闭合标签，避免粘进 JSON 导致补全失败
+      const trailingClose = new RegExp(`\\s*<\\/${TOOL_CLOSE_TAG_BODY}\\s*>\\s*$`, "i").exec(candidateSlice)
+      if (trailingClose) candidateSlice = candidateSlice.slice(0, trailingClose.index)
+    }
+    let call = parseCallPayload(truncated ? completeTruncatedJsonObject(candidateSlice) : candidateSlice)
+    if (!call) {
+      const hybrid = extractHybridToolDsmlCall(src, p, tools)
+      if (hybrid) {
+        call = hybrid.call
+        consumedEnd = hybrid.end
+      }
+    }
     if (!call) continue
     out += src.slice(last, lt)
     calls.push(call)
-    last = truncated ? src.length : end
+    last = consumedEnd
     openRe.lastIndex = last
   }
   if (last === 0) return src
@@ -993,9 +1125,8 @@ export function parseBridgedToolCalls(text, tools) {
   if (!src) return { calls: [], rest: src }
   const calls = []
   let rest = extractToolBlocks(src, calls)
-  // 模型以 <tool_call>{...} 开头却没用 </tool_call> 收尾（实测是换成了 DSML 闭尾）
-  rest = extractUnclosedToolCalls(rest, calls)
-  // 模型没按协议吐 <tool_call> 而是吐了原生 DSML 标记：一并识别还原
+  // 模型以 <tool_call>{...} 开头却没用 </tool_call> 收尾（实测是换成了 DSML 闭尾或混合 DSML parameter）
+  rest = extractUnclosedToolCalls(rest, calls, tools)
   if ((rest.includes("｜") || rest.includes("<|")) && rest.includes("<")) {
     const dsml = parseDsmlInvokes(rest, tools)
     calls.push(...dsml.calls)
@@ -1083,21 +1214,23 @@ export function looksLikeToolCallStart(text) {
 
 /** 流中途块嗅探的前缀长度：<tool_call> 共 11 字符；攒够才有可能判定 */
 const OPEN_TAG = "<tool_call>"
-const CLOSE_TAG_RE = /<\/tool_call>/i
 /** 开标签最长扣留长度：属性式开标签可能带整段 JSON 参数，超过就判定不是开标签 */
 const TOOL_OPEN_TAG_MAX = 64 * 1024
 
 /**
- * 在嗅探窗口里找第一个 <tool_call …> 开标签（引号 / 括号感知，与 scanToolOpenTag 同口径）。
- * @returns {{ idx:number, end:number, attrStyle:boolean } | { pending:number } | null}
+ * 在嗅探窗口里找第一个 <tool_call …>（含抖动变体）开标签（引号 / 括号感知，与 scanToolOpenTag 同口径）。
+ * @returns {{ idx:number, end:number, openLen:number, attrStyle:boolean } | { pending:number } | null}
  */
 function findToolCallOpen(window) {
-  const re = /<tool_call(?=[\s>])/gi
+  const re = new RegExp(TOOL_OPEN_HEAD_RE.source, "gi")
   let m
   while ((m = re.exec(window)) !== null) {
     const idx = m.index
     const tag = scanToolOpenTag(window, idx)
-    if (tag) return { idx, end: tag.end, attrStyle: tag.end - idx + 1 > OPEN_TAG.length }
+    if (tag) {
+      const openLen = m[0].length + 1
+      return { idx, end: tag.end, openLen, attrStyle: tag.end - idx + 1 > openLen }
+    }
     // 还没扫到收尾 '>'：可能是跨片的开标签，扣留等下一片
     if (window.length - idx <= TOOL_OPEN_TAG_MAX) return { pending: idx }
   }
@@ -1107,9 +1240,8 @@ function findToolCallOpen(window) {
 const DSML_MARK_MAX = 64
 /** DSML invoke 开标签（<…｜… invoke name="X">） */
 const DSML_INVOKE_OPEN_RE = /\binvoke\s+name\s*=/i
-/** DSML 块闭合：</…｜… invoke> 或 </…｜… calls> */
-const DSML_BLOCK_CLOSE_RE = /<\/[^<>\n]*｜[^<>\n]* (?:invoke|calls)\s*>/i
-
+/** DSML 块闭合：</…｜… invoke> 或 </…｜… calls>（竖线与关键字间允许无空格） */
+const DSML_BLOCK_CLOSE_RE = /<\/[^<>\n]*｜[^<>\n]*\s*(?:invoke|calls)\s*>/i
 /**
  * 流中途 <tool_call> / DSML 块提取器（状态机，逐段喂数据）。
  *
@@ -1149,7 +1281,7 @@ export function createMidTextExtractor(tools) {
   /** <tool_call> 闭合后的收尾：解析、累积、复位 */
   const closeToolBlock = () => {
     // 属性式开标签在 block 里（开标签整体被收进块），非属性式才补标准开标签
-    const src = /^<tool_call[\s>]/i.test(block) ? `${block}</tool_call>` : `<tool_call>${block}</tool_call>`
+    const src = TOOL_OPEN_AT_START_RE.test(block) ? `${block}</tool_call>` : `<tool_call>${block}</tool_call>`
     const call = parseBridgedToolCalls(src, tools)
     results.push(...call.calls)
     block = ""
@@ -1236,7 +1368,7 @@ export function createMidTextExtractor(tools) {
         const attrStyle = toolOpen.attrStyle
         // 属性式开标签（<tool_call name="X" …>）：整个开标签收进块，
         // closeToolBlock 原样交给 parseBridgedToolCalls 解析属性；标准式才跳过开标签
-        block = attrStyle ? window.slice(idx) : window.slice(idx + OPEN_TAG.length)
+        block = attrStyle ? window.slice(idx) : window.slice(idx + toolOpen.openLen)
         window = ""
         // 块可能在本片段内就闭合了
         const close = findToolCloseTag(block, 0)
@@ -1298,12 +1430,12 @@ export function createMidTextExtractor(tools) {
         continue
       }
 
-      // 孤立的 </tool_call>（块已在别处还原，模型补吐的重复闭合标签）：
+      // 孤立闭合标签（</tool_call>、</task_call>、</task_progress>、</call_call> 等）：
       // 没有对应的收集块，吞掉不让它透成正文（2027-01-01 实拍）
-      const orphanClose = window.search(CLOSE_TAG_RE)
+      const orphanClose = window.search(TOOL_CLOSE_ONE_RE)
       if (orphanClose >= 0) {
         out += window.slice(0, orphanClose)
-        window = window.slice(orphanClose + window.slice(orphanClose).match(CLOSE_TAG_RE)[0].length)
+        window = window.slice(orphanClose + window.slice(orphanClose).match(TOOL_CLOSE_ONE_RE)[0].length)
         continue
       }
 
@@ -1313,14 +1445,18 @@ export function createMidTextExtractor(tools) {
       const lt = window.lastIndexOf("<")
       if (lt >= 0) {
         const tail = window.slice(lt)
-        // '<tool_call' 开头还没扫到收尾 '>'：可能是跨片的属性式开标签（比 OPEN_TAG 长，
-        // 属性值里还可能带 '>' / 换行），继续扣留；扫完整了上面 findToolCallOpen 已匹配
+        // '<tool_call' / '<tool_oll_call' / '<task_call' 开头还没扫到收尾 '>'：
+        // 可能是跨片开标签或属性式开标签，继续扣留；扫完整了上面 findToolCallOpen 已匹配
         const isToolPrefix =
-          (tail.length <= OPEN_TAG.length && OPEN_TAG.toLowerCase().startsWith(tail.toLowerCase()))
-          || (/^<tool_call(?=[\s>])/i.test(tail) && tail.length <= TOOL_OPEN_TAG_MAX)
-        // DSML 标记前缀：'<' 后跟全角竖线（或先到 '</'，闭合标记的开头），还没见到 '>'，且不含换行 / 第二个 '<'
-        // '</' 开头也要扣留：孤立 </tool_call> 闭合标签可能跨片到达（见下方 orphanClose）
-        const isDsmlPrefix = tail.length <= DSML_MARK_MAX && (/^<\/?(?:｜[^<>\n]*)?$/.test(tail) || /^<\/[A-Za-z_-]*$/.test(tail))
+          (tail.length <= 24 && (
+            OPEN_TAG.toLowerCase().startsWith(tail.toLowerCase())
+            || "<task_call>".startsWith(tail.toLowerCase())
+            || /^<(?:tool|task)[a-z_]*$/i.test(tail)
+          ))
+          || (TOOL_OPEN_AT_START_RE.test(tail) && tail.length <= TOOL_OPEN_TAG_MAX)
+        // DSML 标记前缀与闭合标签前缀（含空格变体如 `</tool calls>` / `</ ｜｜DSML`）
+        const isDsmlPrefix = tail.length <= DSML_MARK_MAX
+          && (/^<\/?\s*(?:｜[^<>\n]*)?$/.test(tail) || /^<\/[A-Za-z_-]*(?:\s+[A-Za-z_-]*)?\s*$/.test(tail))
         if (isToolPrefix || isDsmlPrefix) {
           out += window.slice(0, lt)
           window = tail
@@ -1372,7 +1508,7 @@ export function createMidTextExtractor(tools) {
       } else if (inside) {
         // <tool_call> 块没收完：可能是孤儿块（<tool_call>{...} 缺闭合标签）——尝试解析
         // 属性式块的 block 已含开标签本身，别再补一遍（否则变成两个开标签）
-        const raw = /^<tool_call[\s>]/i.test(block) ? block : `${OPEN_TAG}${block}`
+        const raw = TOOL_OPEN_AT_START_RE.test(block) ? block : `${OPEN_TAG}${block}`
         const parsed = parseBridgedToolCalls(raw, tools)
         if (parsed.calls.length > 0) {
           results.push(...parsed.calls)
