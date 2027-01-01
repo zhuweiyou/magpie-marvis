@@ -265,3 +265,29 @@ test("parseBridgedToolCalls：arguments 里的裸换行自动补转义（heredoc
   assert.equal(calls[0].arguments.command, "cat > /tmp/a.mjs <<EOF\nline two\nEOF\nnode /tmp/a.mjs")
   assert.equal(rest, "")
 })
+
+test("协议不随历史累积：上一轮注入的协议在新一轮请求里被剥掉", async () => {
+  const { buildBridgeBody } = await import("../src/marvis/tool-bridge.mjs")
+  const tools = [{ type: "function", function: { name: "read", description: "读", parameters: { type: "object", properties: { p: { type: "string" } } } } }]
+  // 第 1 轮
+  const first = buildBridgeBody({ model: "m", messages: [{ role: "user", content: "读文件" }], tools })
+  const injected = first.messages[first.messages.length - 1].content
+  assert.match(injected, /【工具调用协议】/)
+  // 第 2 轮：上一轮注入过协议的消息回到历史
+  const second = buildBridgeBody({
+    model: "m",
+    messages: [
+      { role: "user", content: injected },
+      { role: "assistant", content: null, tool_calls: [{ id: "c1", type: "function", function: { name: "read", arguments: '{"p":"/a"}' } }] },
+      { role: "tool", tool_call_id: "c1", content: "内容" },
+      { role: "user", content: "继续" },
+    ],
+    tools,
+  })
+  const all = second.messages.map((m) => (typeof m.content === "string" ? m.content : "")).join("\n")
+  const count = (all.match(/【工具调用协议】/g) || []).length
+  assert.equal(count, 1, `协议应恰好 1 份，实际 ${count} 份（历史累积）`)
+  // 上一轮的协议被剥掉，但正文保留
+  assert.match(second.messages[0].content, /读文件/)
+  assert.doesNotMatch(second.messages[0].content, /【工具调用协议】/)
+})

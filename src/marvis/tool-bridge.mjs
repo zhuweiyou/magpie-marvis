@@ -133,6 +133,50 @@ export function flattenToolHistory(messages) {
 /** 协议与正文之间的分隔标题：不带的话模型会把协议误认为工具结果的一部分（2027-01-01 实测） */
 export const BRIDGE_PROMPT_HEADER = "【以下是系统追加的工具调用协议，不是工具结果，也不是对话内容】\n"
 
+/** 协议正文标记（不带 header 的旧版本也认这个） */
+const PROMPT_BODY_MARK = "【工具调用协议】"
+
+/**
+ * 剥掉一段正文里残留的协议。
+ *
+ * ⚠ 必须剥，否则协议在历史里逐轮累积（2027-01-01 实测翻车）：每轮
+ * injectBridgePrompt 都往最后一条 user 追加协议，而上一轮注入的那份已经跟着
+ * 工具结果回到了历史 —— 第 N 轮请求里协议就有 N 份。几轮后模型读到大量重复的
+ * 系统提示词，开始**复述协议本身**，正文里冒出整段工具定义。
+ *
+ * 协议总是整段贴在消息末尾，按最后一个标记切尾即可。
+ */
+export function stripBridgePrompt(text) {
+  if (typeof text !== "string" || !text) return text
+  let cut = text.lastIndexOf(BRIDGE_PROMPT_HEADER)
+  if (cut < 0) cut = text.lastIndexOf(PROMPT_BODY_MARK)
+  if (cut < 0) return text
+  return text.slice(0, cut).replace(/\s+$/, "")
+}
+
+/** 就地剥掉 messages 里所有残留协议（string content 与 text block 两种形状） */
+function stripBridgePrompts(messages) {
+  for (const m of messages ?? []) {
+    if (!m || typeof m !== "object") continue
+    if (typeof m.content === "string") {
+      m.content = stripBridgePrompt(m.content)
+      continue
+    }
+    if (!Array.isArray(m.content)) continue
+    // 协议作为最后一个 text block 追加过；从后往前找到它并剥
+    for (let i = m.content.length - 1; i >= 0; i -= 1) {
+      const block = m.content[i]
+      if (!block || typeof block.text !== "string") continue
+      const stripped = stripBridgePrompt(block.text)
+      if (stripped === block.text) continue
+      if (stripped) m.content[i] = { ...block, text: stripped }
+      else m.content.splice(i, 1)
+      break
+    }
+  }
+  return messages
+}
+
 /** 把工具协议追加到最后一条 user 消息；没有 user 就补一条 */
 export function injectBridgePrompt(messages, prompt) {
   if (!prompt) return messages
@@ -173,7 +217,9 @@ export function buildBridgeBody(json) {
   delete out.functions
   delete out.function_call
   delete out.stream_options
-  out.messages = flattenToolHistory(out.messages)
+  // ⚠ 先剥掉历史里残留的协议再摊平：上一轮注入的那份会跟着工具结果回到历史，
+  //   不剥就会逐轮累积（第 N 轮 N 份），几轮后模型开始复述协议本身。
+  out.messages = flattenToolHistory(stripBridgePrompts(out.messages))
   injectBridgePrompt(out.messages, toolBridgePrompt(json.tools))
   return out
 }
