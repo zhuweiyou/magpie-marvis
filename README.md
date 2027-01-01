@@ -87,3 +87,14 @@ curl -s http://127.0.0.1:3425/v1/images/generations \
 - `n` 最多 4（逐个排队生成，时间翻倍）
 - 不支持 `/images/edits`（返回 400）；Magpie Image 的 `reference_images` 编辑/合成也不可用
 - 在对话里选 `marvis-image` 会返回本地 404（提示去「生图模型」里选）
+
+## 实验：云端 WS relay（`MARVIS_WS_RELAY=1`）
+
+设置环境变量 `MARVIS_WS_RELAY=1` 后，`/v1/chat/completions` 改走官方客户端的云端长连接（WebSocket `agent.run`），不再打 HTTP `/v1/chat/completions`。默认关闭。
+
+- **模型**：WS `agent.run` 没有 model / system / tools 字段，请求里写的 `marvis/...` 不生效，模型由云端默认路由决定
+- **会话**：无状态——每次请求把 `messages` 摊平成一条文本开新会话（`【用户】` / `【助手】` 分段），上下文由文本携带
+- **自定义工具**：沿用文本桥接协议（`<tool_call>` 文本 ↔ 标准 `tool_calls`），多轮工具调用可连续进行
+- **官方工具**：设备端不执行；云端下发官方工具调用时回一条「未实现该工具」的失败结果，让模型自己收尾，不会挂住
+- **流式**：云端在消息结束才给正文（`TEXT_MESSAGE_PROGRESS` 只有字数没有内容），SSE 会先回角色帧、正文到齐后整段发；开了「平滑流式」（`stream_smooth`）会按节拍切成小片显示
+- 每一轮都会现申请 qimei；失败时返回 502 `relay_failed`
