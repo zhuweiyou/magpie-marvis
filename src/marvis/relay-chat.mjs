@@ -19,6 +19,7 @@
 import { randomUUID } from "node:crypto"
 import { runAgentTurn } from "./relay.mjs"
 import { buildBridgeBody, flattenToolHistory, parseBridgedToolCalls, textOf } from "./tool-bridge.mjs"
+import { normalizeTools } from "./tool-schema.mjs"
 import { freshQimei36 } from "./fingerprint.mjs"
 
 /** OpenAI messages → 一条 agent.run 的 message 文本（【用户】/【助手】分段） */
@@ -42,8 +43,10 @@ export function serializeRelayMessages(messages) {
  */
 export function buildRelayRequestMessage(json) {
   if (!json || typeof json !== "object") return ""
-  const bridged = buildBridgeBody(json)
-  const messages = bridged ? bridged.messages : flattenToolHistory(json.messages ?? [], json.tools ?? [])
+  // loader 的 relay 分支在 normalizeTools 之前，这里补一次（parameters 缺 type:"object" / 空 parameters）
+  const input = Array.isArray(json.tools) ? { ...json, tools: normalizeTools(json.tools) } : json
+  const bridged = buildBridgeBody(input)
+  const messages = bridged ? bridged.messages : flattenToolHistory(input.messages ?? [], input.tools ?? [])
   return serializeRelayMessages(messages)
 }
 

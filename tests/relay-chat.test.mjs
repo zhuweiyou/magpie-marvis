@@ -120,6 +120,23 @@ test("buildRelayRequestMessage：带 tools 注入桥接协议", () => {
   assert.ok(msg.includes("北京天气？"))
 })
 
+test("buildRelayRequestMessage：工具 schema 缺 type 时补 type:object", () => {
+  const msg = buildRelayRequestMessage({
+    tools: [
+      {
+        type: "function",
+        function: {
+          name: "get_weather",
+          description: "查天气",
+          parameters: { properties: { city: { type: "string" } }, required: ["city"] },
+        },
+      },
+    ],
+    messages: [{ role: "user", content: "北京天气？" }],
+  })
+  assert.match(msg, /### get_weather[\s\S]*"type":"object"/)
+})
+
 test("buildRelayRequestMessage：历史 tool_calls / tool 结果摊平", () => {
   const msg = buildRelayRequestMessage({
     tools: TOOLS,
