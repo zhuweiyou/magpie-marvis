@@ -638,6 +638,75 @@ function parseJsonNormalized(text) {
   }
 }
 
+/**
+ * 去掉对象 / 数组里多吐出来的闭合括号（字符串内部不动）。
+ * 2027-01-01 实拍：`{"arguments":{...,"run_in_background":false}}]}],"name":"Bash"}`
+ * 在 arguments 闭合与顶层下一个键之间多吐了 `}]}]`。
+ *
+ * 仅在以下两种情况跳过闭合符，避免误合并并排对象或破坏合法结构：
+ * 1. 栈空，或当前闭合符与栈顶类型不匹配（例如栈顶是 `{` 却遇到 `]`）。
+ * 2. 弹出当前 `}` 后栈变空（根对象闭合），但跳过空白与后续连续闭合符后紧跟顶层键 `,"key":`。
+ */
+function stripExtraClosers(src) {
+  let out = ""
+  let inStr = false
+  let esc = false
+  const stack = []
+  for (let i = 0; i < src.length; i += 1) {
+    const ch = src[i]
+    if (inStr) {
+      out += ch
+      if (esc) esc = false
+      else if (ch === "\\") esc = true
+      else if (ch === '"') inStr = false
+      continue
+    }
+    if (ch === '"') {
+      inStr = true
+      out += ch
+      continue
+    }
+    if (ch === "{" || ch === "[") {
+      stack.push(ch)
+      out += ch
+      continue
+    }
+    if (ch === "}" || ch === "]") {
+      const top = stack[stack.length - 1]
+      const matches = (top === "{" && ch === "}") || (top === "[" && ch === "]")
+      if (!matches) continue
+      if (stack.length === 1 && ch === "}") {
+        let j = i + 1
+        while (j < src.length && (/\s/.test(src[j]) || src[j] === "}" || src[j] === "]")) j += 1
+        if (src[j] === ",") {
+          let k = j + 1
+          while (k < src.length && /\s/.test(src[k])) k += 1
+          if (src[k] === '"') {
+            let q = k + 1
+            let qEsc = false
+            while (q < src.length) {
+              if (qEsc) qEsc = false
+              else if (src[q] === "\\") qEsc = true
+              else if (src[q] === '"') break
+              q += 1
+            }
+            if (q < src.length) {
+              let c = q + 1
+              while (c < src.length && /\s/.test(src[c])) c += 1
+              if (src[c] === ":") continue
+            }
+          }
+        }
+      }
+      stack.pop()
+      out += ch
+      continue
+    }
+    out += ch
+  }
+  return out
+}
+
 function parseJsonLoose(text) {
   try {
     return JSON.parse(text)
@@ -650,21 +719,20 @@ function parseJsonLoose(text) {
   } catch {
     /* 再试修复组合 */
   }
-  // 规范转义后仍不合法：按「先修结构、再补截断」惰性尝试常见修复组合
+  // 规范转义后仍不合法：按「先修结构、再补截断、最后清多余闭合」惰性尝试常见修复组合
   const raw = String(text)
+  let escapedNorm
+  const getEscapedNorm = () => (escapedNorm ??= normalizeJsonText(escapeStrayQuotes(raw)))
   const repairs = [
     () => stripTrailingCommas(out),
     () => completeTruncatedJsonObject(out),
     () => stripTrailingCommas(completeTruncatedJsonObject(out)),
     // 先修裸引号再 normalizeJsonText / stripTrailingCommas，避免裸引号错位导致内部的 \| / \n 被跳过
-    () => {
-      const q = normalizeJsonText(escapeStrayQuotes(raw))
-      return stripTrailingCommas(q)
-    },
-    () => {
-      const q = normalizeJsonText(escapeStrayQuotes(raw))
-      return stripTrailingCommas(completeTruncatedJsonObject(q))
-    },
+    () => stripTrailingCommas(getEscapedNorm()),
+    () => stripTrailingCommas(completeTruncatedJsonObject(getEscapedNorm())),
+    // 最后兜底：清理多余闭合括号（如 `...false}}]}],"name":"Bash"}`）
+    () => stripTrailingCommas(stripExtraClosers(out)),
+    () => stripTrailingCommas(stripExtraClosers(getEscapedNorm())),
   ]
   for (const repair of repairs) {
     try {

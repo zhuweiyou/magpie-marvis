@@ -1636,4 +1636,46 @@ test("流式：DSML invoke 块跨片时不丢 parameter（任意分片步长）"
     assert.equal(out.trim(), "先跑个命令。", `step=${step}`)
   }
 })
+=======
+test("parseBridgedToolCalls & 流式：JSON 内多吐闭合括号（}}]}],\"name\"，脱敏实拍）还原且不误伤字符串内括号与并排对象", async () => {
+  const { parseBridgedToolCalls, createMidTextExtractor } = await import("../src/marvis/tool-bridge.mjs")
+  const realShot = `<tool_call>{"arguments":{"command":"cd C:/demo/worktrees && git checkout --theirs package.json 2>/dev/null; grep '"version"' package.json | head -1; grep -c '<<<<<<<' package.json","description":"取 main 版本解决冲突","run_in_background":false}}]}],"name":"Bash"}</tool_call>`
+  const { calls, rest } = parseBridgedToolCalls(realShot)
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].name, "Bash")
+  assert.equal(calls[0].arguments.description, "取 main 版本解决冲突")
+  assert.equal(calls[0].arguments.run_in_background, false)
+  assert.ok(calls[0].arguments.command.includes(`grep '"version"' package.json`))
+  assert.equal(rest, "")
 
+  for (const step of [1, 5, 13]) {
+    const ex = createMidTextExtractor()
+    let out = ""
+    for (let i = 0; i < realShot.length; i += step) out += ex.push(realShot.slice(i, i + step))
+    out += ex.flush()
+    const taken = ex.take().calls
+    assert.equal(taken.length, 1, `step=${step}`)
+    assert.equal(taken[0].name, "Bash", `step=${step}`)
+    assert.equal(taken[0].arguments.run_in_background, false, `step=${step}`)
+    assert.equal(out, "", `step=${step}`)
+  }
+
+  // 字符串内部的 {} / [] 不受影响，仅剥外层多余闭合符
+  const withBraces = `<tool_call>{"name":"Bash","arguments":{"command":"awk '{print $1}' | grep '[a-z]'"}}}]</tool_call>`
+  const r2 = parseBridgedToolCalls(withBraces)
+  assert.equal(r2.calls.length, 1)
+  assert.equal(r2.calls[0].arguments.command, "awk '{print $1}' | grep '[a-z]'")
+  assert.equal(r2.rest, "")
+
+  // 反向：并排两个对象不得被误合并成一个调用
+  const adjacent = `<tool_call>{"name":"A","arguments":{}},{"name":"B","arguments":{}}</tool_call>`
+  const r3 = parseBridgedToolCalls(adjacent)
+  assert.equal(r3.calls.length, 0)
+  assert.ok(r3.rest.includes('{"name":"A","arguments":{}},{"name":"B","arguments":{}}'))
+  const ex = createMidTextExtractor()
+  let out = ""
+  for (let i = 0; i < adjacent.length; i += 4) out += ex.push(adjacent.slice(i, i + 4))
+  out += ex.flush()
+  assert.equal(ex.take().calls.length, 0)
+  assert.equal(out, adjacent)
+})
