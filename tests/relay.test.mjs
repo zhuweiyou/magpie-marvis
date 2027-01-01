@@ -400,3 +400,71 @@ test("runAgentTurn：blocking.start → blocking.reply 拒绝；blocking.resolve
   ws.emit({ cmd: "stream", chunks: [b64({ event: "subscription.end", data: { terminal: true } })] })
   await p
 })
+
+test("runAgentTurn：多 agent 子文本过滤——优先 message_complete(isFinal)，其次主 agent 文本", async () => {
+  FakeWebSocket.instances = []
+  _resetRelayCaches()
+  const p = runAgentTurn(ACCT, {
+    qimei36: QIMEI,
+    message: "你好",
+    fetchImpl: fakeFetch(),
+    WebSocketImpl: FakeWebSocket,
+    timeoutMs: 5000,
+  })
+  const ws = await waitForSocket()
+  ws.onopen?.()
+  ws.emit({
+    cmd: "ack",
+    payload: { event: "agent.run", type: "ack", data: { ok: true, conversation_id: "conv_m", response_id: "resp_m" } },
+  })
+  ws.emit({
+    cmd: "stream",
+    chunks: [
+      b64({ event: "subscription.ready", data: { recovery: false } }),
+      b64({ event: "ag_ui_event", data: { type: "TEXT_MESSAGE_END", content: "正在分派任务" } }),
+      b64({
+        event: "ag_ui_event",
+        data: { type: "TEXT_MESSAGE_END", agentId: "a1", agentName: "File Agent", content: "子 agent 过程文本" },
+      }),
+      b64({
+        event: "ag_ui_event",
+        data: {
+          type: "CUSTOM",
+          name: "message_complete",
+          value: { content: "最终答复", metadata: { isFinal: true } },
+        },
+      }),
+      b64({ event: "subscription.end", data: { terminal: true } }),
+    ],
+  })
+  const res = await p
+  assert.equal(res.text, "最终答复")
+
+  // 无 message_complete：取主 agent 最后一条 TEXT_MESSAGE_END，子 agent 文本不参与
+  FakeWebSocket.instances = []
+  _resetRelayCaches()
+  const p2 = runAgentTurn(ACCT, {
+    qimei36: QIMEI,
+    message: "你好",
+    fetchImpl: fakeFetch(),
+    WebSocketImpl: FakeWebSocket,
+    timeoutMs: 5000,
+  })
+  const ws2 = await waitForSocket()
+  ws2.onopen?.()
+  ws2.emit({
+    cmd: "ack",
+    payload: { event: "agent.run", type: "ack", data: { ok: true, conversation_id: "conv_m2", response_id: "resp_m2" } },
+  })
+  ws2.emit({
+    cmd: "stream",
+    chunks: [
+      b64({ event: "ag_ui_event", data: { type: "TEXT_MESSAGE_END", content: "正在分派任务" } }),
+      b64({ event: "ag_ui_event", data: { type: "TEXT_MESSAGE_END", agentId: "a1", content: "子 agent 文本" } }),
+      b64({ event: "ag_ui_event", data: { type: "TEXT_MESSAGE_END", content: "主回答" } }),
+      b64({ event: "subscription.end", data: { terminal: true } }),
+    ],
+  })
+  const res2 = await p2
+  assert.equal(res2.text, "主回答")
+})

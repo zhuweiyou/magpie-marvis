@@ -464,6 +464,8 @@ export async function runAgentTurn(acct, opts = {}) {
     let conversation = conversationId || "";
     let responseId = "";
     let text = "";
+    let lastMainText = "";
+    let finalText = "";
     let reasoning = "";
     let status = "";
     let usage = null;
@@ -534,15 +536,28 @@ export async function runAgentTurn(acct, opts = {}) {
         return;
       }
       if (ev.event === "subscription.end") {
-        done({ conversationId: conversation, responseId, text, reasoning, status, usage, events, uskeyNonce });
+        // 最终正文的优先级：
+        //   1. CUSTOM message_complete(isFinal) 的 content —— 主 agent 明确给出的最终答复；
+        //   2. 主 agent 最后一条 TEXT_MESSAGE_END（无 agentId 的那些）—— 实抓里主 agent 会先发
+        //      几条「正在分派任务 / 正在查找可用工具」过程文本，最后一条才是答复；
+        //   3. 都没有时退回所有 TEXT_MESSAGE_END 的拼接。
+        // 子 agent 的 TEXT_MESSAGE_END 带 agentId/agentName（过程文本），不参与最终正文。
+        const outText = finalText || lastMainText || text;
+        done({ conversationId: conversation, responseId, text: outText, reasoning, status, usage, events, uskeyNonce });
         return;
       }
       if (ev.event === "ag_ui_event") {
         const data = ev.data ?? {};
         if (data.type === "TEXT_MESSAGE_END") {
-          text += String(data.content ?? "");
+          const content = String(data.content ?? "");
+          text += content;
+          if (!data.agentId) lastMainText = content;
           const tu = data.rawEvent?.token_usage;
           if (tu && typeof tu === "object") usage = tu;
+        } else if (data.type === "CUSTOM") {
+          if (data.name === "message_complete" && data.value?.metadata?.isFinal) {
+            finalText = String(data.value.content ?? "");
+          }
         } else if (data.type === "REASONING_MESSAGE_END") {
           reasoning += String(data.content ?? "");
         } else if (data.type === "RUN_FINISHED") {
