@@ -22,6 +22,7 @@ import {
   applyBridgeCalls,
   looksLikeToolCallStart,
   createMidTextExtractor,
+  sanitizeLeakedHistory,
 } from "../marvis/tool-bridge.mjs"
 import { unpackToolCallStream } from "../marvis/tool-unpack-stream.mjs"
 import { requestGate } from "../marvis/request-gate.mjs"
@@ -372,17 +373,60 @@ export function loaderHook(input, options = {}) {
         const bridgeStreamResponse = (res) => {
           const decoder = new TextDecoder()
           const encoder = new TextEncoder()
+          /** 工具定义（只为 DSML 参数按 schema 还原类型；取不到也无妨） */
+          const bridgeTools = Array.isArray(requestJson?.tools) ? requestJson.tools : undefined
           let sseBuf = ""
           let textBuf = "" // 疑似工具调用的正文缓冲
           let decided = false // 是否已判定为普通文本（判定后零缓冲直通）
           let finishSeen = null
+          let heldFinish = null // 块还没闭合时先扣住的 finish_reason，等闭合 / 流尾再补发
           let meta = null
-          const mid = createMidTextExtractor() // 直通路径的中途块嗅探器
+          const mid = createMidTextExtractor(bridgeTools) // 直通路径的中途块嗅探器
           /** 已下发的 tool_calls 数（中途块还原用；决定 finish_reason 改写与否） */
           let midCalls = 0
 
+          /** 中途块还原出的 tool_calls 帧（index 接着已下发的数） */
+          const emitMidToolCalls = (controller, calls) => {
+            if (!calls.length) return
+            const startIdx = midCalls
+            midCalls += calls.length
+            const base = meta && typeof meta === "object" ? meta : { object: "chat.completion.chunk" }
+            const tcPayload = {
+              ...base,
+              object: base.object || "chat.completion.chunk",
+              choices: [{
+                index: 0,
+                delta: {
+                  tool_calls: calls.map((c, index) => ({
+                    index: startIdx + index,
+                    id: `call_${String(startIdx + index + 1).padStart(24, "0")}`,
+                    type: "function",
+                    function: { name: c.name, arguments: JSON.stringify(c.arguments ?? {}) },
+                  })),
+                },
+                finish_reason: null,
+              }],
+            }
+            controller.enqueue(encoder.encode(`data: ${JSON.stringify(tcPayload)}\n\n`))
+          }
+
+          /** 扣住的 finish 帧（块闭合 / 流尾后补发；已有中途调用时改写成 tool_calls） */
+          const emitHeldFinish = (controller) => {
+            if (heldFinish === null) return
+            const fr = midCalls > 0 ? "tool_calls" : heldFinish
+            heldFinish = null
+            finishSeen = fr
+            const base = meta && typeof meta === "object" ? meta : { object: "chat.completion.chunk" }
+            const payload = {
+              ...base,
+              object: base.object || "chat.completion.chunk",
+              choices: [{ index: 0, delta: {}, finish_reason: fr }],
+            }
+            controller.enqueue(encoder.encode(`data: ${JSON.stringify(payload)}\n\n`))
+          }
+
           const emitToolCalls = (controller) => {
-            const { calls, rest } = parseBridgedToolCalls(textBuf)
+            const { calls, rest } = parseBridgedToolCalls(textBuf, bridgeTools)
             if (calls.length > 0) {
               const base = meta && typeof meta === "object" ? meta : { object: "chat.completion.chunk" }
               const payload = {
@@ -408,7 +452,8 @@ export function loaderHook(input, options = {}) {
               }
               controller.enqueue(encoder.encode("data: [DONE]\n\n"))
             } else {
-              // 不是工具调用：把缓冲正文按原 finish 吐回
+              // 不是工具调用：把缓冲正文（已剥掉泄漏的 DSML 标记）按原 finish 吐回
+              textBuf = rest
               if (textBuf) {
                 const base = meta && typeof meta === "object" ? meta : { object: "chat.completion.chunk" }
                 const payload = {
@@ -449,7 +494,7 @@ export function loaderHook(input, options = {}) {
                 if (looksLikeToolCallStart(textBuf)) {
                   return // 继续缓冲
                 }
-                // 判定为普通文本：把缓冲交给中途嗅探器（它同样会拦截块），
+                // 判定为普通文本：把缓冲交给中途嗅探器（它同样会拦截块 / DSML 标记），
                 // 之后零缓冲直通
                 decided = true
                 delta.content = mid.push(textBuf)
@@ -461,35 +506,19 @@ export function loaderHook(input, options = {}) {
               // 嗅探器刚完整解析出块：把 tool_calls 帧插在本帧前面
               if (mid.hasResult()) {
                 const { calls, rest } = mid.take()
-                if (calls.length > 0) {
-                  midCalls += calls.length
-                  const base = meta && typeof meta === "object" ? meta : { object: "chat.completion.chunk" }
-                  const tcPayload = {
-                    ...base,
-                    object: base.object || "chat.completion.chunk",
-                    choices: [{
-                      index: 0,
-                      delta: {
-                        tool_calls: calls.map((c, index) => ({
-                          index: midCalls - calls.length + index,
-                          id: `call_${String(midCalls - calls.length + index + 1).padStart(24, "0")}`,
-                          type: "function",
-                          function: { name: c.name, arguments: JSON.stringify(c.arguments ?? {}) },
-                        })),
-                      },
-                      finish_reason: null,
-                    }],
-                  }
-                  controller.enqueue(encoder.encode(`data: ${JSON.stringify(tcPayload)}\n\n`))
-                  // 块的 rest（块间正文）并进本帧
-                  delta.content = (delta.content ?? "") + rest
-                }
+                emitMidToolCalls(controller, calls)
+                // 块的 rest（块间正文）并进本帧
+                delta.content = (delta.content ?? "") + rest
               }
-              // 本帧正文可能被嗅探器扣留（疑似块前缀）——空了也别整帧吞：
-              // role / 其他 delta 字段还在。只有 content 变空串且无其他改动时照发。
             }
             if (finish !== null) {
               finishSeen = finish
+              if (mid.inBlock()) {
+                // 块还没闭合（如 <tool_call> 缺闭合标签）：先扣住 finish 帧，
+                // 否则客户端先收到 stop，后面流尾还原出来的 tool_calls 会被忽略
+                heldFinish = finish
+                return
+              }
               // 上游带 finish 时若已有中途块还原，finish_reason 要改成 tool_calls
               //（客户端以 finish_reason 判断这轮是否执行工具）
               if (midCalls > 0) {
@@ -500,6 +529,8 @@ export function loaderHook(input, options = {}) {
               }
             }
             controller.enqueue(encoder.encode(`data: ${JSON.stringify(json)}\n\n`))
+            // 块刚闭合：补发之前扣住的 finish 帧
+            if (heldFinish !== null && !mid.inBlock()) emitHeldFinish(controller)
           }
 
           const body = res.body.pipeThrough(new TransformStream({
@@ -526,9 +557,14 @@ export function loaderHook(input, options = {}) {
               if (!decided) {
                 emitToolCalls(controller)
               } else {
-                // 普通文本直通路径：把嗅探器的残料（半个块 / 窗口余料）当正文补发，
-                // 避免截断流的尾巴被吞。finish 已随帧透出；补 [DONE]。
+                // 普通文本直通路径：流尾把残料处理掉——未闭合块（<tool_call>{...} 缺
+                // 闭合标签、被截断的 DSML 块）里能解析的调用也还原出来，
+                // 剩余正文补发，避免截断流的尾巴被吞。补 [DONE]。
                 const leftover = mid.flush()
+                if (mid.hasResult()) {
+                  const { calls } = mid.take()
+                  emitMidToolCalls(controller, calls)
+                }
                 if (leftover) {
                   const base = meta && typeof meta === "object" ? meta : { object: "chat.completion.chunk" }
                   const payload = {
@@ -537,6 +573,7 @@ export function loaderHook(input, options = {}) {
                   }
                   controller.enqueue(encoder.encode(`data: ${JSON.stringify(payload)}\n\n`))
                 }
+                emitHeldFinish(controller)
                 controller.enqueue(encoder.encode("data: [DONE]\n\n"))
               }
             },
@@ -598,6 +635,9 @@ export function loaderHook(input, options = {}) {
               if (bridged) {
                 json = bridged
                 bridgedThisRequest = true
+                changed = true
+              } else if (Array.isArray(json.messages) && sanitizeLeakedHistory(json.messages, json.tools) > 0) {
+                // 无 tools 的请求也可能带着上一轮泄漏的 DSML 历史文本（模型会照着学）——同样清洗
                 changed = true
               }
               try {

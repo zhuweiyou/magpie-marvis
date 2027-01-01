@@ -8,6 +8,15 @@ import { loaderHook } from "../src/hooks/loader.mjs"
 import { OFFICIAL_SYSTEM_MARKER } from "../src/marvis/official-system.mjs"
 
 const MODEL = "deepseek-v4.1-flash-official"
+
+// 2027-01-01 实拍泄漏形状（已脱敏：路径 / 参数内容替换成演示值，标记与换行结构原样保留）：
+// 模型按协议以 <tool_call>{...} 开头，却没有 </tool_call>，而是用 DeepSeek 原生 DSML 标记收尾。
+// 三行分别是：JSON 紧跟第一个 </｜▁DSML｜▁parameter>、第二个 </…parameter>、</…calls>。
+const DSML_TAIL_LEAK = [
+  '<tool_call>{"name":"Bash","arguments":{"command":"echo \\"demo\\" && ls /tmp/demo","description":"查看目录内容"}}</｜｜DSML｜｜ parameter>',
+  "</｜｜DSML｜｜ parameter>",
+  "</｜｜DSML｜｜ calls>",
+].join("\n")
 const AUTH = {
   access: "test-access-token",
   metadata: { openid: "test-openid", guid: "0123456789abcdef0123456789abcdef", loginType: "1" },
@@ -290,4 +299,218 @@ test("协议不随历史累积：上一轮注入的协议在新一轮请求里�
   // 上一轮的协议被剥掉，但正文保留
   assert.match(second.messages[0].content, /读文件/)
   assert.doesNotMatch(second.messages[0].content, /【工具调用协议】/)
+})
+
+const leakToolsBody = () => ({
+  model: MODEL,
+  messages: [
+    { role: "system", content: "自定义 persona" },
+    { role: "user", content: "看下 /tmp/demo 目录" },
+  ],
+  tools: [{
+    type: "function",
+    function: {
+      name: "Bash",
+      description: "跑命令",
+      parameters: { type: "object", properties: { command: { type: "string" }, description: { type: "string" } } },
+    },
+  }],
+})
+
+const LEAK_ARGS = { command: 'echo "demo" && ls /tmp/demo', description: "查看目录内容" }
+
+test("parseBridgedToolCalls：<tool_call> JSON 开头 + DSML 标记收尾（脱敏实拍）", async () => {
+  const { parseBridgedToolCalls } = await import("../src/marvis/tool-bridge.mjs")
+  const { calls, rest } = parseBridgedToolCalls(DSML_TAIL_LEAK)
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].name, "Bash")
+  assert.deepEqual(calls[0].arguments, LEAK_ARGS)
+  assert.ok(!rest.includes("｜"), `正文不应残留 DSML 标记：${JSON.stringify(rest)}`)
+})
+
+test("非流式桥接响应：<tool_call> + DSML 标记收尾（脱敏实拍）仍还原成标准 tool_calls", async () => {
+  const upstream = {
+    id: "chatcmpl-x",
+    object: "chat.completion",
+    model: "deepseek-v4.1-flash-external",
+    choices: [{
+      index: 0,
+      finish_reason: "stop",
+      message: { role: "assistant", content: DSML_TAIL_LEAK },
+    }],
+  }
+  await withHarness(
+    () => new Response(JSON.stringify(upstream), { status: 200, headers: { "content-type": "application/json" } }),
+    async ({ response }) => {
+      assert.equal(response.status, 200)
+      const parsed = await response.json()
+      const msg = parsed.choices[0].message
+      assert.equal(parsed.choices[0].finish_reason, "tool_calls")
+      assert.equal(msg.tool_calls?.[0]?.function.name, "Bash")
+      assert.deepEqual(JSON.parse(msg.tool_calls[0].function.arguments), LEAK_ARGS)
+      assert.ok(!String(msg.content ?? "").includes("｜"), "正文不应残留 DSML 标记")
+    },
+    leakToolsBody,
+  )
+})
+
+test("流式桥接响应：<tool_call> + DSML 标记收尾（脱敏实拍）还原成 tool_calls 帧，正文不残留标记", async () => {
+  const chunk = (delta, finish = null) => ({
+    id: "x", object: "chat.completion.chunk", model: "m",
+    choices: [{ index: 0, delta, finish_reason: finish }],
+  })
+  // 按 7 字符一片模拟上游分片，覆盖标签跨 chunk 边界的情况
+  let src = ""
+  for (let i = 0; i < DSML_TAIL_LEAK.length; i += 7) {
+    src += `data: ${JSON.stringify(chunk({ content: DSML_TAIL_LEAK.slice(i, i + 7) }))}\n\n`
+  }
+  src += `data: ${JSON.stringify(chunk({}, "stop"))}\n\ndata: [DONE]\n\n`
+  await withHarness(
+    () => new Response(src, { status: 200, headers: { "content-type": "text/event-stream" } }),
+    async ({ response }) => {
+      assert.equal(response.status, 200)
+      const text = await response.text()
+      const callsFound = []
+      let finish = null
+      let content = ""
+      for (const line of text.split("\n")) {
+        if (!line.startsWith("data:")) continue
+        const p = line.slice(5).trim()
+        if (!p || p === "[DONE]") continue
+        const d = JSON.parse(p)
+        const ch = d.choices?.[0]
+        if (ch?.finish_reason) finish = ch.finish_reason
+        if (typeof ch?.delta?.content === "string") content += ch.delta.content
+        for (const tc of ch?.delta?.tool_calls ?? []) callsFound.push(tc)
+      }
+      assert.equal(finish, "tool_calls")
+      assert.equal(callsFound.length, 1)
+      assert.equal(callsFound[0].function.name, "Bash")
+      assert.deepEqual(JSON.parse(callsFound[0].function.arguments), LEAK_ARGS)
+      assert.ok(!content.includes("｜"), `正文不应残留 DSML 标记：${JSON.stringify(content)}`)
+      assert.ok(!content.includes("<tool_call>"), `正文不应残留 <tool_call>：${JSON.stringify(content)}`)
+    },
+    leakToolsBody,
+  )
+})
+
+test("流式桥接响应：先说一句再输出未闭合 <tool_call>（脱敏实拍）→ 中途还原，finish 改写为 tool_calls", async () => {
+  const chunk = (delta, finish = null) => ({
+    id: "x", object: "chat.completion.chunk", model: "m",
+    choices: [{ index: 0, delta, finish_reason: finish }],
+  })
+  const full = `好的，我来看看。${DSML_TAIL_LEAK}`
+  let src = ""
+  for (let i = 0; i < full.length; i += 5) {
+    src += `data: ${JSON.stringify(chunk({ content: full.slice(i, i + 5) }))}\n\n`
+  }
+  src += `data: ${JSON.stringify(chunk({}, "stop"))}\n\ndata: [DONE]\n\n`
+  await withHarness(
+    () => new Response(src, { status: 200, headers: { "content-type": "text/event-stream" } }),
+    async ({ response }) => {
+      const text = await response.text()
+      const callsFound = []
+      let finish = null
+      let content = ""
+      for (const line of text.split("\n")) {
+        if (!line.startsWith("data:")) continue
+        const p = line.slice(5).trim()
+        if (!p || p === "[DONE]") continue
+        const d = JSON.parse(p)
+        const ch = d.choices?.[0]
+        if (ch?.finish_reason) finish = ch.finish_reason
+        if (typeof ch?.delta?.content === "string") content += ch.delta.content
+        for (const tc of ch?.delta?.tool_calls ?? []) callsFound.push(tc)
+      }
+      assert.equal(finish, "tool_calls")
+      assert.equal(callsFound.length, 1)
+      assert.equal(callsFound[0].function.name, "Bash")
+      assert.deepEqual(JSON.parse(callsFound[0].function.arguments), LEAK_ARGS)
+      assert.equal(content, "好的，我来看看。")
+    },
+    leakToolsBody,
+  )
+})
+
+test("流式桥接响应：先说一句再吐原生 DSML invoke 块 → 中途还原成 tool_calls", async () => {
+  const chunk = (delta, finish = null) => ({
+    id: "x", object: "chat.completion.chunk", model: "m",
+    choices: [{ index: 0, delta, finish_reason: finish }],
+  })
+  // 原生 DSML 标记：'<｜▁DSML▁｜ …>'（全角竖线 U+FF5C + U+2581），用转义写避免编辑器改动字符
+  const D = "\uFF5C\u2581DSML\u2581\uFF5C"
+  const native = [
+    `<${D} calls>`,
+    `<${D} invoke name="Bash">`,
+    `<${D} parameter name="command" string="true">echo hi</${D} parameter>`,
+    `</${D} invoke>`,
+    `</${D} calls>`,
+  ].join("\n")
+  const full = `先跑个命令。\n${native}`
+  let src = ""
+  for (let i = 0; i < full.length; i += 9) {
+    src += `data: ${JSON.stringify(chunk({ content: full.slice(i, i + 9) }))}\n\n`
+  }
+  src += `data: ${JSON.stringify(chunk({}, "stop"))}\n\ndata: [DONE]\n\n`
+  await withHarness(
+    () => new Response(src, { status: 200, headers: { "content-type": "text/event-stream" } }),
+    async ({ response }) => {
+      const text = await response.text()
+      const callsFound = []
+      let finish = null
+      let content = ""
+      for (const line of text.split("\n")) {
+        if (!line.startsWith("data:")) continue
+        const p = line.slice(5).trim()
+        if (!p || p === "[DONE]") continue
+        const d = JSON.parse(p)
+        const ch = d.choices?.[0]
+        if (ch?.finish_reason) finish = ch.finish_reason
+        if (typeof ch?.delta?.content === "string") content += ch.delta.content
+        for (const tc of ch?.delta?.tool_calls ?? []) callsFound.push(tc)
+      }
+      assert.equal(finish, "tool_calls")
+      assert.equal(callsFound.length, 1)
+      assert.equal(callsFound[0].function.name, "Bash")
+      assert.deepEqual(JSON.parse(callsFound[0].function.arguments), { command: "echo hi" })
+      assert.ok(!content.includes("｜"), `正文不应残留 DSML 标记：${JSON.stringify(content)}`)
+      assert.match(content, /先跑个命令。/)
+    },
+    leakToolsBody,
+  )
+})
+
+test("历史清洗：assistant 正文里泄漏的 DSML 标记被剥掉，user / tool 内容不动", async () => {
+  const { buildBridgeBody, flattenToolHistory, sanitizeLeakedHistory } = await import("../src/marvis/tool-bridge.mjs")
+  const tools = [{
+    type: "function",
+    function: { name: "Bash", description: "跑命令", parameters: { type: "object", properties: { command: { type: "string" } } } },
+  }]
+  // 桥接请求：assistant 泄漏文本被清洗，正文里不再有 DSML 标记
+  const bridged = buildBridgeBody({
+    model: "m",
+    messages: [
+      { role: "user", content: "hi" },
+      { role: "assistant", content: `刚才出错了：${DSML_TAIL_LEAK}` },
+      { role: "user", content: "继续" },
+    ],
+    tools,
+  })
+  const assistant = bridged.messages.find((m) => m.role === "assistant")
+  assert.ok(assistant && typeof assistant.content === "string")
+  assert.ok(!assistant.content.includes("｜"), `assistant 历史不应残留 DSML 标记：${JSON.stringify(assistant.content)}`)
+  assert.match(assistant.content, /刚才出错了/)
+  // 不带 tools 的摊平路径同样清洗
+  const flat = flattenToolHistory([
+    { role: "assistant", content: [{ type: "text", text: `泄漏：${DSML_TAIL_LEAK}` }] },
+  ], tools)
+  assert.ok(!JSON.stringify(flat).includes("｜"))
+  // 无 tools 请求：只清 assistant；user 里的原文（用户粘贴的讨论内容）保留
+  const msgs = [
+    { role: "user", content: DSML_TAIL_LEAK },
+    { role: "assistant", content: DSML_TAIL_LEAK },
+  ]
+  assert.equal(sanitizeLeakedHistory(msgs), 1)
+  assert.equal(msgs[0].content, DSML_TAIL_LEAK)
+  assert.ok(!msgs[1].content.includes("｜"))
 })
