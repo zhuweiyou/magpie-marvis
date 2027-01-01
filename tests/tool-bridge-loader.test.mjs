@@ -1540,6 +1540,34 @@ test("parseBridgedToolCalls：<tool invoke ...> 开标签 + DSML parameter 块�
   assert.equal(rest, "")
 })
 
+test("parseBridgedToolCalls & 流式：属性式开标签 + 闭合标签包 DSML parameter 块的参数合并（issue #35 审阅残余）", async () => {
+  const { parseBridgedToolCalls, createMidTextExtractor } = await import("../src/marvis/tool-bridge.mjs")
+  const variants = [
+    '<tool invoke name="Bash"><｜DSML｜ parameter name="command" string="true">echo hi</｜DSML｜ parameter></tool invoke>',
+    '<tool_call name="Bash"><｜DSML｜ parameter name="command" string="true">echo hi</｜DSML｜ parameter></tool_call>',
+  ]
+  for (const raw of variants) {
+    const { calls, rest } = parseBridgedToolCalls(raw)
+    assert.equal(calls.length, 1, raw)
+    assert.equal(calls[0].name, "Bash", raw)
+    assert.deepEqual(calls[0].arguments, { command: "echo hi" }, raw)
+    assert.equal(rest, "", raw)
+  }
+  for (const raw of variants) {
+    const stream = `我先跑一下。\n${raw}尾巴`
+    for (const step of [1, 3, 5, 8, 13]) {
+      const ex = createMidTextExtractor()
+      let out = ""
+      for (let i = 0; i < stream.length; i += step) out += ex.push(stream.slice(i, i + step))
+      out += ex.flush()
+      const { calls } = ex.take()
+      assert.equal(calls.length, 1, `step=${step}`)
+      assert.deepEqual(calls[0].arguments, { command: "echo hi" }, `step=${step}`)
+      assert.equal(out, "我先跑一下。\n尾巴", `step=${step}`)
+    }
+  }
+})
+
 test("parseBridgedToolCalls：半拆多键形态（arguments + 其它参数）按 schema 也拆壳（issue #35）", async () => {
   const { parseBridgedToolCalls } = await import("../src/marvis/tool-bridge.mjs")
   const tools = [{

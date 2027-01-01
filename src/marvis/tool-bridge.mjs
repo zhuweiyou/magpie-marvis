@@ -1026,7 +1026,7 @@ function findToolCloseTag(src, from, { allowDesyncFallback = true } = {}) {
  *
  * @returns {string} 去掉所有已解析块后的正文
  */
-function extractToolBlocks(src, calls) {
+function extractToolBlocks(src, calls, tools) {
   const openRe = new RegExp(TOOL_OPEN_HEAD_SRC, "g")
   let out = ""
   let last = 0
@@ -1046,6 +1046,21 @@ function extractToolBlocks(src, calls) {
     let call = parseCallPayload(src.slice(bodyStart, bodyEnd))
     if (!call && open.attrs.length > 0 && ATTR_TOOL_HEAD_RE.test(src.slice(lt, lt + 16))) {
       call = parseAttributeToolCall(src, lt)
+      // 属性式开标签 + body 里带 DSML parameter 块（杂交形态，issue #35 审查残余）：
+      // 参数写在 body 的 parameter 块里而不是属性里，扫一遍并进 arguments，
+      // 否则整个 body 被丢弃只剩 arguments: {}（<tool_call name="Bash">…</tool_call> 同理）
+      if (call) {
+        const body = src.slice(bodyStart, bodyEnd)
+        if (body.includes("｜") || body.includes("<|")) {
+          const types = schemaTypeMap(tools)
+          const paramRe = new RegExp(DSML_PARAM_RE.source, "g")
+          for (const p of body.matchAll(paramRe)) {
+            const paramName = p[1]
+            if (call.arguments[paramName] !== undefined) continue
+            call.arguments[paramName] = coerceDsmlValue(p[3], p[2], types.get(call.name)?.get(paramName) || "")
+          }
+        }
+      }
     }
     if (!call) {
       openRe.lastIndex = after
@@ -1257,7 +1272,7 @@ export function parseBridgedToolCalls(text, tools) {
   if (!src) return { calls: [], rest: src }
   const calls = []
   const orphanParams = []
-  let rest = extractToolBlocks(src, calls)
+  let rest = extractToolBlocks(src, calls, tools)
   // 模型以 <tool_call>{...} 开头却没用 </tool_call> 收尾（实测是换成了 DSML 闭尾或混合 DSML parameter）
   rest = extractUnclosedToolCalls(rest, calls, tools)
   if ((rest.includes("｜") || rest.includes("<|")) && rest.includes("<")) {
