@@ -648,6 +648,56 @@ function scanJsonObjectEnd(src, openBrace) {
 }
 
 /**
+ * 找与开标签配对的闭合标签（`<\/tool_call\s*>`），字符串感知。
+ *
+ * 实拍（2027-01-01）：模型把协议样例当参数写进 arguments（写测试 / grep 命令），
+ * JSON 字符串里含闭合标签字面量。普通 search 在字符串内提前截断：非流式整块
+ * 解析失败透成正文，流式把半截 JSON 当正文吐出去。
+ *
+ * 跳过属性式开标签本身（引号 / 括号感知，与 scanToolOpenTag 同口径）；
+ * body 扫描时跟踪双引号字符串（含反斜杠转义），字符串内的同名文本不算闭合。
+ *
+ * @param {string} src
+ * @param {number} from 起点（通常是 bodyStart；流式 attrStyle 块传 0，块头是开标签）
+ * @returns {{ index: number, length: number } | null}
+ */
+function findToolCloseTag(src, from) {
+  let p = from
+  // 块里含属性式开标签本身（流式 attrStyle 块）：先跳过开标签
+  if (src[p] === "<" && /^<tool_call(?=[\s>])/i.test(src.slice(p, p + 11))) {
+    const open = scanToolOpenTag(src, p)
+    if (!open) return null
+    p = open.end + 1
+  }
+  let inStr = false
+  let esc = false
+  for (let i = p; i < src.length; i += 1) {
+    const ch = src[i]
+    if (inStr) {
+      if (esc) {
+        esc = false
+        continue
+      }
+      if (ch === "\\") {
+        esc = true
+        continue
+      }
+      if (ch === '"') inStr = false
+      continue
+    }
+    if (ch === '"') {
+      inStr = true
+      continue
+    }
+    if (ch === "<") {
+      const m = /^<\/tool_call\s*>/i.exec(src.slice(i))
+      if (m) return { index: i, length: m[0].length }
+    }
+  }
+  return null
+}
+
+/**
  * 提取已闭合的 <tool_call …>…</tool_call> 块（开标签用 scanToolOpenTag 扫描，不用正则）。
  *
  * 为什么不用 /<tool_call(?:\s[^>]*)?>[\s\S]*?<\/tool_call>/：属性值里带 '>'（重定向、比较式）
@@ -668,11 +718,10 @@ function extractToolBlocks(src, calls) {
     // 开标签扫不完（JSON 未闭合 / 流式残片）：留给 extractUnclosedToolCalls 兜底
     if (!open) continue
     const bodyStart = open.end + 1
-    const rel = src.slice(bodyStart).search(/<\/tool_call\s*>/i)
-    if (rel < 0) continue
-    const bodyEnd = bodyStart + rel
-    const closeText = /^<\/tool_call\s*>/i.exec(src.slice(bodyEnd))[0]
-    const after = bodyEnd + closeText.length
+    const close = findToolCloseTag(src, bodyStart)
+    if (!close) continue
+    const bodyEnd = close.index
+    const after = close.index + close.length
     // 先按 JSON 载荷解析；解析不出再看属性式（参数全在开标签属性里）
     let call = parseCallPayload(src.slice(bodyStart, bodyEnd))
     if (!call && open.attrs.length > 0) call = parseAttributeToolCall(src, lt)
@@ -706,7 +755,8 @@ function extractUnclosedToolCalls(src, calls) {
     const after = open.end + 1
     const tail = src.slice(after)
     // 正常闭合块（后面先遇到 </tool_call> 而不是下一个 <tool_call>）不归这里管
-    const closeIdx = tail.search(/<\/tool_call>/i)
+    const close = findToolCloseTag(src, after)
+    const closeIdx = close ? close.index - after : -1
     const nextOpenIdx = tail.search(/<tool_call(?=[\s>])/i)
     if (closeIdx >= 0 && (nextOpenIdx < 0 || closeIdx < nextOpenIdx)) continue
     // 对象可以紧跟开标签，也可以隔空白 / ```json 围栏
@@ -943,11 +993,10 @@ export function createMidTextExtractor(tools) {
         }
         return ""
       }
-      const close = block.search(CLOSE_TAG_RE)
-      if (close >= 0) {
-        const match = block.match(CLOSE_TAG_RE)[0]
-        const after = block.slice(close + match.length)
-        block = block.slice(0, close)
+      const close = findToolCloseTag(block, 0)
+      if (close) {
+        const after = block.slice(close.index + close.length)
+        block = block.slice(0, close.index)
         closeToolBlock()
         // 闭合标签后面的余料继续走正常路径（可能是新的块开头）
         return feed(after)
@@ -988,11 +1037,10 @@ export function createMidTextExtractor(tools) {
         block = attrStyle ? window.slice(idx) : window.slice(idx + OPEN_TAG.length)
         window = ""
         // 块可能在本片段内就闭合了
-        const close = block.search(CLOSE_TAG_RE)
-        if (close >= 0) {
-          const match = block.match(CLOSE_TAG_RE)[0]
-          const after = block.slice(close + match.length)
-          block = block.slice(0, close)
+        const close = findToolCloseTag(block, 0)
+        if (close) {
+          const after = block.slice(close.index + close.length)
+          block = block.slice(0, close.index)
           closeToolBlock()
           return out + feed(after)
         }
@@ -1121,7 +1169,8 @@ export function createMidTextExtractor(tools) {
         leftover = parsed.rest
       } else if (inside) {
         // <tool_call> 块没收完：可能是孤儿块（<tool_call>{...} 缺闭合标签）——尝试解析
-        const raw = `${OPEN_TAG}${block}`
+        // 属性式块的 block 已含开标签本身，别再补一遍（否则变成两个开标签）
+        const raw = /^<tool_call[\s>]/i.test(block) ? block : `${OPEN_TAG}${block}`
         const parsed = parseBridgedToolCalls(raw, tools)
         if (parsed.calls.length > 0) {
           results.push(...parsed.calls)

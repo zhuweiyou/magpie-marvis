@@ -799,3 +799,43 @@ test("流式：属性式 arguments=\"{…}\" 跨片还原（脱敏实拍）", as
     assert.equal(out, "", `step=${step} 正文不应残留块原文`)
   }
 })
+
+// ===== 2027-01-01 第五批实拍：arguments 的 JSON 字符串里含闭合标签字面量 =====
+// 模型把协议样例当参数写进 arguments（写测试 / grep 命令），普通 search 在字符串内
+// 提前截断：非流式整块解析失败透成正文，流式把半截 JSON 当正文吐出去。
+const CLOSE_TAG_TEXT = "</" + "tool_call>"
+const CLOSE_TAG_LITERAL_SHAPE = `<tool_call>${JSON.stringify({ name: "Bash", arguments: { command: `grep '${CLOSE_TAG_TEXT}' f` } })}${CLOSE_TAG_TEXT}`
+
+test("parseBridgedToolCalls：JSON 字符串内含闭合标签字面量不截断（脱敏）", async () => {
+  const { parseBridgedToolCalls } = await import("../src/marvis/tool-bridge.mjs")
+  const { calls, rest } = parseBridgedToolCalls(CLOSE_TAG_LITERAL_SHAPE)
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].name, "Bash")
+  assert.equal(calls[0].arguments.command, `grep '${CLOSE_TAG_TEXT}' f`)
+  assert.equal(rest, "")
+})
+
+test("流式：JSON 字符串内含闭合标签字面量不提前闭合（脱敏）", async () => {
+  const { createMidTextExtractor } = await import("../src/marvis/tool-bridge.mjs")
+  for (const step of [1, 5, 13]) {
+    const ex = createMidTextExtractor()
+    let out = ""
+    for (let i = 0; i < CLOSE_TAG_LITERAL_SHAPE.length; i += step) out += ex.push(CLOSE_TAG_LITERAL_SHAPE.slice(i, i + step))
+    out += ex.flush()
+    const { calls } = ex.take()
+    assert.equal(calls.length, 1, `step=${step}`)
+    assert.equal(calls[0].name, "Bash", `step=${step}`)
+    assert.equal(calls[0].arguments.command, `grep '${CLOSE_TAG_TEXT}' f`, `step=${step}`)
+    assert.equal(out, "", `step=${step}`)
+  }
+})
+
+test("parseBridgedToolCalls：属性式属性值内含闭合标签字面量不截断（脱敏）", async () => {
+  const { parseBridgedToolCalls } = await import("../src/marvis/tool-bridge.mjs")
+  const raw = `<tool_call name="Bash" command="grep '${CLOSE_TAG_TEXT}' f">${CLOSE_TAG_TEXT}`
+  const { calls, rest } = parseBridgedToolCalls(raw)
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].name, "Bash")
+  assert.equal(calls[0].arguments.command, `grep '${CLOSE_TAG_TEXT}' f`)
+  assert.equal(rest, "")
+})
