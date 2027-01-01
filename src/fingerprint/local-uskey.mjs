@@ -57,7 +57,7 @@ function xorBuf(a, b) {
   return out;
 }
 
-function teaDualfeedback(data, key = K_TEA) {
+export function teaDualfeedback(data, key = K_TEA) {
   if (data.length % 8) throw new Error(`tea_dualfeedback 需 8 字节对齐: ${data.length}`);
   const out = Buffer.alloc(data.length);
   let sPrev = Buffer.alloc(8);
@@ -89,7 +89,7 @@ function buildWeekJson(sec, count = 19, exe = WEEK_EXE) {
   return out;
 }
 
-function b64CustomEncode(raw) {
+export function b64CustomEncode(raw) {
   const std = raw.toString("base64");
   let out = "";
   for (const ch of std) out += REV[ch] ?? ch;

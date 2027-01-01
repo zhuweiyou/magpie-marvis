@@ -2,6 +2,16 @@ import { createHash } from "node:crypto"
 import { readFile } from "node:fs/promises"
 
 export { mintUskey, buildTlv, buildStream, buildPayload, selftest } from "./local-uskey.mjs"
+export {
+  mintMacUskey,
+  buildMacPayload,
+  buildMacStream,
+  macBusInfo,
+  macUskeyVersion,
+  macField16,
+  macCrc16,
+  selftest as macUskeySelftest,
+} from "./mac-uskey.mjs"
 export { generateQimei } from "./qimei-client.mjs"
 
 export function macForOpenid(openid) {
