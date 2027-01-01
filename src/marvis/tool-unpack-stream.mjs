@@ -262,7 +262,11 @@ export function unpackToolCallStream(res, options = {}) {
     if (finish) {
       flushTools()
       const restDelta = { ...delta }
-      delete restDelta.tool_calls
+      // ⚠ packed:true 时 tool_calls 已由 flushTools 还原并单独发出，这里剥掉避免重复；
+      //   packed:false 时 tool_calls 是上游/桥接层的**真实输出**（文本桥接把 <tool_call>
+      //   解析成标准帧，且 tool_calls 与 finish_reason 在**同一帧**里），剥掉就等于吞掉
+      //   整个工具调用 —— 下游只收到 finish_reason:"tool_calls" 却没有任何 tool_calls。
+      if (packed) delete restDelta.tool_calls
       const nextChoices = choices.map((c, i) => (i === 0 ? { ...c, delta: restDelta } : c))
       queue.push({ kind: "raw", text: `data: ${JSON.stringify({ ...payload, choices: nextChoices })}\n\n` })
       wake()

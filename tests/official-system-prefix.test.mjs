@@ -41,7 +41,7 @@ test("OpenAI chat：system content 为 text block 数组时加到第一个文本
 
 test("Anthropic：顶层 system 字符串", () => {
   const body = { system: "自定义 persona", messages: [{ role: "user", content: "hi" }] }
-  const out = prependOfficialSystem(body)
+  const out = prependOfficialSystem(body, "anthropic")
   assert.equal(out.system, `${PREFIX}\n\n自定义 persona`)
 })
 
@@ -50,23 +50,41 @@ test("Anthropic：顶层 system text block 数组", () => {
     system: [{ type: "text", text: "自定义 persona" }, { type: "text", text: "第二段" }],
     messages: [],
   }
-  const out = prependOfficialSystem(body)
+  const out = prependOfficialSystem(body, "anthropic")
   assert.equal(out.system[0].text, `${PREFIX}\n\n自定义 persona`)
   assert.equal(out.system[1].text, "第二段")
 })
 
+test("Anthropic：没有顶层 system 时补官方模板", () => {
+  const body = { messages: [{ role: "user", content: "hi" }] }
+  const out = prependOfficialSystem(body, "anthropic")
+  assert.equal(out.system, PREFIX)
+})
+
 test("Responses：顶层 instructions", () => {
   const body = { instructions: "自定义 persona", input: "hi" }
-  const out = prependOfficialSystem(body)
+  const out = prependOfficialSystem(body, "responses")
   assert.equal(out.instructions, `${PREFIX}\n\n自定义 persona`)
 })
 
-test("已经是官方开头 / 没有 system / 空 system：原样返回", () => {
+test("Responses：没有 instructions 时补官方模板", () => {
+  const body = { input: "hi" }
+  const out = prependOfficialSystem(body, "responses")
+  assert.equal(out.instructions, PREFIX)
+})
+
+test("OpenAI chat：没有 system 时在 messages 最前面插入官方模板", () => {
+  const body = { messages: [{ role: "user", content: "hi" }] }
+  const out = prependOfficialSystem(body)
+  assert.equal(out.messages.length, 2)
+  assert.equal(out.messages[0].role, "system")
+  assert.equal(out.messages[0].content, PREFIX)
+  assert.equal(out.messages[1], body.messages[0])
+})
+
+test("已经是官方开头 / 空 system：原样返回", () => {
   const already = { messages: [{ role: "system", content: `${MARKER}\n内容` }, { role: "user", content: "hi" }] }
   assert.equal(prependOfficialSystem(already), already)
-
-  const none = { messages: [{ role: "user", content: "hi" }] }
-  assert.equal(prependOfficialSystem(none), none)
 
   const empty = { messages: [{ role: "system", content: "   " }, { role: "user", content: "hi" }] }
   assert.equal(prependOfficialSystem(empty), empty)

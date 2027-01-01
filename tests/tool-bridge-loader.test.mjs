@@ -1,0 +1,267 @@
+import test from "node:test"
+import assert from "node:assert/strict"
+import { mkdtempSync, rmSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+
+import { loaderHook } from "../src/hooks/loader.mjs"
+import { OFFICIAL_SYSTEM_MARKER } from "../src/marvis/official-system.mjs"
+
+const MODEL = "deepseek-v4.1-flash-official"
+const AUTH = {
+  access: "test-access-token",
+  metadata: { openid: "test-openid", guid: "0123456789abcdef0123456789abcdef", loginType: "1" },
+}
+
+function makeInput() {
+  return {
+    magpie: {
+      option: () => undefined,
+    },
+  }
+}
+
+function body(extra = {}) {
+  return {
+    model: MODEL,
+    messages: [
+      { role: "system", content: "自定义 persona" },
+      { role: "user", content: "hi" },
+    ],
+    ...extra,
+  }
+}
+
+async function withHarness(reply, run, makeBody = body) {
+  const dir = mkdtempSync(join(tmpdir(), "marvis-loader-test-"))
+  const oldFetch = globalThis.fetch
+  const oldConfig = process.env.MAGPIE_CONFIG
+  const oldQimei = process.env.MARVIS_QIMEI36
+  const calls = []
+  process.env.MAGPIE_CONFIG = dir
+  process.env.MARVIS_QIMEI36 = "a".repeat(36)
+  globalThis.fetch = async (url, init) => {
+    calls.push({ url, init, body: String(init?.body ?? "") })
+    return reply(calls.length)
+  }
+
+  try {
+    const factory = loaderHook(makeInput(), {})
+    const hooks = await factory(async () => AUTH)
+    const response = await hooks.fetch("https://example.test/v1/chat/completions", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(makeBody()),
+    })
+    await run({ response, calls })
+  } finally {
+    globalThis.fetch = oldFetch
+    if (oldConfig === undefined) delete process.env.MAGPIE_CONFIG
+    else process.env.MAGPIE_CONFIG = oldConfig
+    if (oldQimei === undefined) delete process.env.MARVIS_QIMEI36
+    else process.env.MARVIS_QIMEI36 = oldQimei
+    rmSync(dir, { recursive: true, force: true })
+  }
+}
+
+test("内置行为：官方模板无条件前置（不需要选项）", async () => {
+  await withHarness(() => new Response("{}", { status: 200, headers: { "content-type": "application/json" } }), async ({ response, calls }) => {
+    assert.equal(response.status, 200)
+    assert.equal(calls.length, 1)
+    const parsed = JSON.parse(calls[0].body)
+    assert.equal(parsed.messages[0].role, "system")
+    const system = parsed.messages[0].content
+    assert.ok(system.startsWith(OFFICIAL_SYSTEM_MARKER))
+    assert.ok(system.endsWith("自定义 persona"))
+  })
+})
+
+test("内置行为：无 system 的请求自动补官方模板", async () => {
+  const noSystem = () => ({ model: MODEL, messages: [{ role: "user", content: "hi" }] })
+  await withHarness(() => new Response("{}", { status: 200, headers: { "content-type": "application/json" } }), async ({ response, calls }) => {
+    assert.equal(response.status, 200)
+    assert.equal(calls.length, 1)
+    const parsed = JSON.parse(calls[0].body)
+    assert.equal(parsed.messages[0].role, "system")
+    assert.ok(parsed.messages[0].content.startsWith(OFFICIAL_SYSTEM_MARKER))
+    assert.equal(parsed.messages[1].content, "hi")
+  }, noSystem)
+})
+
+test("带 tools 的请求：首发即文本桥接（tools 字段被移除、协议进 user）", async () => {
+  const toolsBody = () => ({
+    model: MODEL,
+    messages: [
+      { role: "system", content: "自定义 persona" },
+      { role: "user", content: "帮我读一下 /tmp/a.txt" },
+    ],
+    tools: [
+      { type: "function", function: { name: "read", description: "读文件", parameters: { type: "object", properties: { path: { type: "string" } }, required: ["path"] } } },
+      { type: "function", function: { name: "bash", description: "跑命令", parameters: { type: "object", properties: { cmd: { type: "string" } }, required: ["cmd"] } } },
+    ],
+  })
+  await withHarness(() => new Response("{}", { status: 200, headers: { "content-type": "application/json" } }), async ({ response, calls }) => {
+    assert.equal(response.status, 200)
+    assert.equal(calls.length, 1)
+    const parsed = JSON.parse(calls[0].body)
+    assert.equal(parsed.tools, undefined)
+    assert.equal(parsed.tool_choice, undefined)
+    // 官方前缀仍在 system
+    assert.ok(parsed.messages[0].content.startsWith(OFFICIAL_SYSTEM_MARKER))
+    // 桥接协议在最后一条 user
+    const lastUser = parsed.messages[parsed.messages.length - 1]
+    assert.equal(lastUser.role, "user")
+    assert.match(lastUser.content, /【工具调用协议】/)
+    assert.match(lastUser.content, /### read/)
+    assert.match(lastUser.content, /### bash/)
+    assert.match(lastUser.content, /<tool_call>/)
+  }, toolsBody)
+})
+
+test("桥接请求 + 历史工具调用：摊平成文本，role:tool 变 user", async () => {
+  const histBody = () => ({
+    model: MODEL,
+    messages: [
+      { role: "user", content: "读 /tmp/a.txt" },
+      { role: "assistant", content: null, tool_calls: [{ id: "c1", type: "function", function: { name: "read", arguments: '{"path":"/tmp/a.txt"}' } }] },
+      { role: "tool", tool_call_id: "c1", content: "hello" },
+      { role: "user", content: "继续" },
+    ],
+    tools: [{ type: "function", function: { name: "read", description: "读文件", parameters: { type: "object", properties: { path: { type: "string" } } } } }],
+  })
+  await withHarness(() => new Response("{}", { status: 200, headers: { "content-type": "application/json" } }), async ({ response, calls }) => {
+    assert.equal(response.status, 200)
+    const parsed = JSON.parse(calls[0].body)
+    assert.equal(parsed.tools, undefined)
+    // 官方 system + 摊平后的消息里不应再有 role:"tool" 或 tool_calls
+    for (const m of parsed.messages) {
+      assert.notEqual(m.role, "tool")
+      assert.equal(m.tool_calls, undefined)
+    }
+    const joined = parsed.messages.map((m) => `${m.role}:${typeof m.content === "string" ? m.content : ""}`).join("\n")
+    assert.match(joined, /<tool_call>/)
+    assert.match(joined, /【工具结果 read】/)
+  }, histBody)
+})
+
+test("非流式桥接响应：正文里的 <tool_call> 还原成标准 tool_calls", async () => {
+  const toolsBody = () => ({
+    model: MODEL,
+    messages: [
+      { role: "user", content: "读文件" },
+    ],
+    tools: [{ type: "function", function: { name: "read", description: "读文件", parameters: { type: "object", properties: { path: { type: "string" } } } } }],
+  })
+  const upstream = {
+    id: "chatcmpl-x",
+    object: "chat.completion",
+    model: "deepseek-v4.1-flash-external",
+    choices: [{
+      index: 0,
+      finish_reason: "stop",
+      message: {
+        role: "assistant",
+        content: '<tool_call>{"name": "read", "arguments": {"path": "/tmp/a.txt"}}</tool_call>',
+      },
+    }],
+  }
+  await withHarness(() => new Response(JSON.stringify(upstream), { status: 200, headers: { "content-type": "application/json" } }), async ({ response, calls }) => {
+    assert.equal(response.status, 200)
+    const parsed = await response.json()
+    const msg = parsed.choices[0].message
+    assert.equal(parsed.choices[0].finish_reason, "tool_calls")
+    assert.equal(msg.tool_calls[0].function.name, "read")
+    assert.deepEqual(JSON.parse(msg.tool_calls[0].function.arguments), { path: "/tmp/a.txt" })
+    // 正文不再含标记
+    assert.equal(msg.content, null)
+  }, toolsBody)
+})
+
+test("流式桥接响应：正文以 <tool_call> 开头时缓冲并在流尾还原", async () => {
+  const toolsBody = () => ({
+    model: MODEL,
+    messages: [{ role: "user", content: "读文件" }],
+    tools: [{ type: "function", function: { name: "read", description: "读", parameters: { type: "object", properties: { path: { type: "string" } } } } }],
+  })
+  const chunk = (delta, finish = null) => ({
+    id: "x", object: "chat.completion.chunk", model: "m",
+    choices: [{ index: 0, delta, finish_reason: finish }],
+  })
+  // 完整正文 = <tool_call>{...}</tool_call>，按 6 字符一片模拟上游分片
+  const full = '<tool_call>{"name":"read","arguments":{"path":"/tmp/a.txt"}}</tool_call>'
+  let src = ""
+  for (let i = 0; i < full.length; i += 6) {
+    src += `data: ${JSON.stringify(chunk({ content: full.slice(i, i + 6) }))}\n\n`
+  }
+  src += `data: ${JSON.stringify(chunk({}, "stop"))}\n\ndata: [DONE]\n\n`
+  await withHarness(() => new Response(src, { status: 200, headers: { "content-type": "text/event-stream" } }), async ({ response, calls }) => {
+    assert.equal(response.status, 200)
+    const text = await response.text()
+    const callsFound = []
+    let finish = null
+    let content = ""
+    for (const line of text.split("\n")) {
+      if (!line.startsWith("data:")) continue
+      const p = line.slice(5).trim()
+      if (!p || p === "[DONE]") continue
+      const d = JSON.parse(p)
+      const ch = d.choices?.[0]
+      if (ch?.finish_reason) finish = ch.finish_reason
+      if (typeof ch?.delta?.content === "string") content += ch.delta.content
+      for (const tc of ch?.delta?.tool_calls ?? []) callsFound.push(tc)
+    }
+    assert.equal(finish, "tool_calls")
+    assert.equal(callsFound.length, 1)
+    assert.equal(callsFound[0].function.name, "read")
+    assert.deepEqual(JSON.parse(callsFound[0].function.arguments), { path: "/tmp/a.txt" })
+    assert.ok(!content.includes("<tool_call>"))
+  }, toolsBody)
+})
+
+test("流式桥接响应：普通文本零缓冲直通（不误伤正常回答）", async () => {
+  const toolsBody = () => ({
+    model: MODEL,
+    messages: [{ role: "user", content: "你好" }],
+    tools: [{ type: "function", function: { name: "read", description: "读", parameters: { type: "object", properties: { path: { type: "string" } } } } }],
+  })
+  const chunk = (delta, finish = null) => ({
+    id: "x", object: "chat.completion.chunk", model: "m",
+    choices: [{ index: 0, delta, finish_reason: finish }],
+  })
+  let src = `data: ${JSON.stringify(chunk({ content: "你好" }))}\n\n`
+  src += `data: ${JSON.stringify(chunk({ content: "！今天天气不错。" }))}\n\n`
+  src += `data: ${JSON.stringify(chunk({}, "stop"))}\n\ndata: [DONE]\n\n`
+  await withHarness(() => new Response(src, { status: 200, headers: { "content-type": "text/event-stream" } }), async ({ response }) => {
+    assert.equal(response.status, 200)
+    const text = await response.text()
+    let content = ""
+    let finish = null
+    for (const line of text.split("\n")) {
+      if (!line.startsWith("data:")) continue
+      const p = line.slice(5).trim()
+      if (!p || p === "[DONE]") continue
+      const d = JSON.parse(p)
+      const ch = d.choices?.[0]
+      if (ch?.finish_reason) finish = ch.finish_reason
+      if (typeof ch?.delta?.content === "string") content += ch.delta.content
+    }
+    assert.equal(content, "你好！今天天气不错。")
+    assert.equal(finish, "stop")
+  }, toolsBody)
+})
+
+test("parseBridgedToolCalls：arguments 里的裸换行自动补转义（heredoc / 多行命令）", async () => {
+  const { parseBridgedToolCalls } = await import("../src/marvis/tool-bridge.mjs")
+  // 模型写多行命令时换行经常不转义 —— 严格 JSON.parse 失败会让整块当正文透出
+  const raw = [
+    '<tool_call>{"name":"Bash","arguments":{"command":"cat > /tmp/a.mjs <<EOF',
+    "line two",
+    "EOF",
+    'node /tmp/a.mjs"}}</tool_call>',
+  ].join("\n")
+  const { calls, rest } = parseBridgedToolCalls(raw)
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].name, "Bash")
+  assert.equal(calls[0].arguments.command, "cat > /tmp/a.mjs <<EOF\nline two\nEOF\nnode /tmp/a.mjs")
+  assert.equal(rest, "")
+})

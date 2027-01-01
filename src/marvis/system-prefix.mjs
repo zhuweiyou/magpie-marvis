@@ -21,69 +21,98 @@ function firstTextBlock(blocks) {
 }
 
 /**
- * 给第一条 system 追加官方模板前缀。
+ * 判断请求形状。显式传入的 shape 优先；没传就按字段推断。
+ *
+ * ⚠ 只靠字段推断有歧义：`{messages:[{role:"user"}]}` 既可能是 OpenAI chat、
+ * 也可能是 Anthropic（Anthropic 的 system 是**顶层字段**，不在 messages 里）。
+ * loader 有 URL，能确定协议，所以一定要把 shape 传进来。
+ */
+function resolveShape(body, shape) {
+  if (shape === "anthropic" || shape === "responses" || shape === "chat") return shape
+  if (body && typeof body === "object") {
+    if (body.instructions !== undefined || body.input !== undefined) return "responses"
+    if (typeof body.system === "string" || Array.isArray(body.system)) return "anthropic"
+  }
+  return "chat"
+}
+
+/** Anthropic / Responses：顶层只有一个 system（或 instructions）字段 */
+function prefixTopLevel(body, key) {
+  const value = body[key]
+
+  if (typeof value === "string") {
+    const next = prefixedText(value)
+    if (next === null) return body
+    return { ...body, [key]: next }
+  }
+
+  if (Array.isArray(value)) {
+    const blockIndex = firstTextBlock(value)
+    if (blockIndex < 0) return body
+    const next = prefixedText(value[blockIndex].text)
+    if (next === null) return body
+    const blocks = value.slice()
+    blocks[blockIndex] = { ...blocks[blockIndex], text: next }
+    return { ...body, [key]: blocks }
+  }
+
+  // 没有该字段：补官方模板（上游 2027-01-01 起无 system 也 403）
+  return { ...body, [key]: OFFICIAL_SYSTEM_PREFIX }
+}
+
+/**
+ * 给请求注入官方模板前缀。
+ *
+ * 2027-01-01 起官方模板是硬性要求：普通 system / 折成 user / 无 system 一律 403
+ * （issue #22）。因此这里不再只是「前缀」，还负责**补缺失的 system**。
  *
  * 支持三种请求体：
- *   OpenAI chat：messages[] 里的第一条 role: "system"
- *   Anthropic：顶层 system 字符串或 [{type:"text", text}]
- *   Responses：顶层 instructions 字符串
+ *   chat      ：messages[] 里的第一条 role: "system"；没有就在最前面插一条官方模板
+ *   anthropic ：顶层 system 字符串或 [{type:"text", text}]；没有就补官方字符串
+ *   responses ：顶层 instructions 字符串；没有就补官方字符串
  *
  * @param {any} body JSON.parse 后的请求体
- * @returns {any} 改过的**新对象**，或原对象（没有 system / 空 system / 已经是官方开头）
+ * @param {"chat"|"anthropic"|"responses"} [shape] 请求形状（按 URL 判定，不传则按字段推断）
+ * @returns {any} 改过的**新对象**，或原对象（已是官方开头且无缺失）
  */
-export function prependOfficialSystem(body) {
+export function prependOfficialSystem(body, shape) {
   if (!body || typeof body !== "object") return body
 
-  if (Array.isArray(body.messages)) {
-    for (let i = 0; i < body.messages.length; i += 1) {
-      const message = body.messages[i]
-      if (!message || message.role !== "system") continue
+  const resolved = resolveShape(body, shape)
 
-      if (typeof message.content === "string") {
-        const next = prefixedText(message.content)
-        if (next === null) return body
-        const messages = body.messages.slice()
-        messages[i] = { ...message, content: next }
-        return { ...body, messages }
-      }
+  if (resolved === "anthropic") return prefixTopLevel(body, "system")
+  if (resolved === "responses") return prefixTopLevel(body, "instructions")
 
-      if (Array.isArray(message.content)) {
-        const blockIndex = firstTextBlock(message.content)
-        if (blockIndex < 0) return body
-        const next = prefixedText(message.content[blockIndex].text)
-        if (next === null) return body
-        const content = message.content.slice()
-        content[blockIndex] = { ...content[blockIndex], text: next }
-        const messages = body.messages.slice()
-        messages[i] = { ...message, content }
-        return { ...body, messages }
-      }
+  if (!Array.isArray(body.messages)) return body
 
-      return body
+  for (let i = 0; i < body.messages.length; i += 1) {
+    const message = body.messages[i]
+    if (!message || message.role !== "system") continue
+
+    if (typeof message.content === "string") {
+      const next = prefixedText(message.content)
+      if (next === null) return body
+      const messages = body.messages.slice()
+      messages[i] = { ...message, content: next }
+      return { ...body, messages }
     }
+
+    if (Array.isArray(message.content)) {
+      const blockIndex = firstTextBlock(message.content)
+      if (blockIndex < 0) return body
+      const next = prefixedText(message.content[blockIndex].text)
+      if (next === null) return body
+      const content = message.content.slice()
+      content[blockIndex] = { ...content[blockIndex], text: next }
+      const messages = body.messages.slice()
+      messages[i] = { ...message, content }
+      return { ...body, messages }
+    }
+
+    return body
   }
 
-  if (typeof body.instructions === "string") {
-    const next = prefixedText(body.instructions)
-    if (next === null) return body
-    return { ...body, instructions: next }
-  }
-
-  if (typeof body.system === "string") {
-    const next = prefixedText(body.system)
-    if (next === null) return body
-    return { ...body, system: next }
-  }
-
-  if (Array.isArray(body.system)) {
-    const blockIndex = firstTextBlock(body.system)
-    if (blockIndex < 0) return body
-    const next = prefixedText(body.system[blockIndex].text)
-    if (next === null) return body
-    const system = body.system.slice()
-    system[blockIndex] = { ...system[blockIndex], text: next }
-    return { ...body, system }
-  }
-
-  return body
+  // 没有 system：在最前面插入一条官方模板
+  const messages = [{ role: "system", content: OFFICIAL_SYSTEM_PREFIX }, ...body.messages]
+  return { ...body, messages }
 }

@@ -133,28 +133,6 @@ export function canonicalModelId(model) {
 
 export const PLUGIN_OPTIONS = Object.freeze([
   Object.freeze({
-    key: "official_system_always",
-    label: "Always inject the official system template (off: turn on when unavailable)",
-    labels: { zh: "始终注入官方 system（不可用时尝试开启）" },
-    default: false,
-    placement: "top",
-    confirm: "Every request that has a system prompt will start with the official Marvis template instead of waiting for a 403.",
-    confirms: {
-      zh: "之后每个带 system 的请求都会先注入官方模板，不再等 403；没有 system 的请求不变。",
-    },
-  }),
-  Object.freeze({
-    key: "system_to_user_always",
-    label: "Always fold system into a user message (default on)",
-    labels: { zh: "始终把 system 折成 user（默认开启）" },
-    default: true,
-    placement: "top",
-    confirm: "Every request that has a system prompt will send it as a leading user message instead of a system message.",
-    confirms: {
-      zh: "之后每个带 system 的请求都会把 system 折成最前面一条 user 消息再发送；没有 system 的请求不变。",
-    },
-  }),
-  Object.freeze({
     key: "stream_smooth",
     label: "Smooth streaming output (optional: paces text deltas instead of bursty chunks)",
     labels: { zh: "平滑流式输出（可选：正文按节拍吐出，减少一段一段跳）" },
