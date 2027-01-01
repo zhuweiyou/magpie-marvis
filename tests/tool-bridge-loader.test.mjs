@@ -1278,3 +1278,45 @@ test("loader：tool_choice:auto 的带 tools 请求照常桥接并还原", async
   }, toolsBody)
 })
 
+
+test("loader：tool_choice:none 的流式响应——块被吞掉但不产出 tool_calls 帧", async () => {
+  const toolsBody = () => ({
+    model: MODEL,
+    messages: [{ role: "user", content: "hi" }],
+    tools: [{ type: "function", function: { name: "read", description: "读", parameters: { type: "object", properties: { p: { type: "string" } } } } }],
+    tool_choice: "none",
+    stream: true,
+  })
+  const chunk = (delta, finish = null) => ({
+    id: "x", object: "chat.completion.chunk", model: "m",
+    choices: [{ index: 0, delta, finish_reason: finish }],
+  })
+  // 模型仍然吐了工具块（尽管协议没注入），客户端禁止调工具
+  const full = '<tool_call>{"name":"read","arguments":{"p":"/a"}}</tool_call>'
+  let src = ""
+  for (let i = 0; i < full.length; i += 6) {
+    src += "data: " + JSON.stringify(chunk({ content: full.slice(i, i + 6) })) + "\n\n"
+  }
+  src += "data: " + JSON.stringify(chunk({}, "stop")) + "\n\n" + "data: [DONE]\n\n"
+  await withHarness(() => new Response(src, { status: 200, headers: { "content-type": "text/event-stream" } }), async ({ response }) => {
+    assert.equal(response.status, 200)
+    const text = await response.text()
+    const callsFound = []
+    let finish = null
+    let content = ""
+    for (const line of text.split("\n")) {
+      if (!line.startsWith("data:")) continue
+      const p = line.slice(5).trim()
+      if (!p || p === "[DONE]") continue
+      const d = JSON.parse(p)
+      const ch = d.choices?.[0]
+      if (ch?.finish_reason) finish = ch.finish_reason
+      if (typeof ch?.delta?.content === "string") content += ch.delta.content
+      for (const tc of ch?.delta?.tool_calls ?? []) callsFound.push(tc)
+    }
+    assert.equal(callsFound.length, 0, "tool_choice:none 不得产出可执行调用")
+    assert.equal(finish, "stop", "finish_reason 不得被改写成 tool_calls")
+    assert.ok(!content.includes("<tool_call>"), "协议块不应透成正文")
+  }, toolsBody)
+})
+
