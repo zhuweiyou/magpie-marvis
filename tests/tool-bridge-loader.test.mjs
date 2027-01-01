@@ -1667,6 +1667,15 @@ test("parseBridgedToolCalls & 流式：JSON 内多吐闭合括号（}}]}],\"name
   assert.equal(r2.calls[0].arguments.command, "awk '{print $1}' | grep '[a-z]'")
   assert.equal(r2.rest, "")
 
+  // Python 代码下标里的裸引号 `item["fontSize"]`（紧跟 `]`）在对象值内不得误判为字符串闭合
+  const pySubscript = `<tool_call>{"arguments":{"file_path":"a.py","old_string":"x = int(item["fontSize"]) if item.get("position") else None","new_string":"x = item["fontSize"]"}}]}],"name":"Edit"}</tool_call>`
+  const rPy = parseBridgedToolCalls(pySubscript)
+  assert.equal(rPy.calls.length, 1)
+  assert.equal(rPy.calls[0].name, "Edit")
+  assert.equal(rPy.calls[0].arguments.old_string, 'x = int(item["fontSize"]) if item.get("position") else None')
+  assert.equal(rPy.calls[0].arguments.new_string, 'x = item["fontSize"]')
+  assert.equal(rPy.rest, "")
+
   // 反向：并排两个对象不得被误合并成一个调用
   const adjacent = `<tool_call>{"name":"A","arguments":{}},{"name":"B","arguments":{}}</tool_call>`
   const r3 = parseBridgedToolCalls(adjacent)

@@ -534,11 +534,17 @@ function escapeStrayQuotes(src) {
     }
     if (ch === '"') {
       let j = i + 1
-      while (j < src.length && /\s/.test(src[j])) j += 1
       const next = src[j]
+      const top = stack[stack.length - 1]
       let closes = false
-      if (next === undefined || next === "}" || next === "]") {
+      if (next === undefined) {
         closes = true
+      } else if (next === "}") {
+        // 数组内部的 `"}` 不可能闭合数组（如数组元素里的 awk '{print "hi"}'）
+        closes = top !== "["
+      } else if (next === "]") {
+        // 对象值字符串内部的 `"]`（如 Python 代码 item["fontSize"]）不是字符串收尾
+        closes = top === "["
       } else if (next === ":") {
         // 值字符串内部的 `":`（如 grep "foo": bar）不是键收尾
         closes = !strAfterColon
@@ -548,8 +554,7 @@ function escapeStrayQuotes(src) {
         let k = j + 1
         while (k < src.length && /\s/.test(src[k])) k += 1
         const afterComma = src.slice(k, k + 8)
-        const inArray = stack[stack.length - 1] === "["
-        closes = inArray
+        closes = top === "["
           ? /^(?:["{\[\]-]|true\b|false\b|null\b|[0-9]|[}\]])/.test(afterComma)
           : /^(?:"|[}\]])/.test(afterComma)
       }
