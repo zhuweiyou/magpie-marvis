@@ -130,21 +130,25 @@ export function flattenToolHistory(messages) {
   return merged
 }
 
+/** 协议与正文之间的分隔标题：不带的话模型会把协议误认为工具结果的一部分（2027-01-01 实测） */
+export const BRIDGE_PROMPT_HEADER = "【以下是系统追加的工具调用协议，不是工具结果，也不是对话内容】\n"
+
 /** 把工具协议追加到最后一条 user 消息；没有 user 就补一条 */
 export function injectBridgePrompt(messages, prompt) {
   if (!prompt) return messages
+  const block = BRIDGE_PROMPT_HEADER + prompt
   for (let i = messages.length - 1; i >= 0; i -= 1) {
     const m = messages[i]
     if (!m || m.role !== "user") continue
     if (Array.isArray(m.content)) {
-      messages[i] = { ...m, content: [...m.content, { type: "text", text: `\n\n${prompt}` }] }
+      messages[i] = { ...m, content: [...m.content, { type: "text", text: `\n\n${block}` }] }
     } else {
       const text = typeof m.content === "string" ? m.content : textOf(m.content)
-      messages[i] = { ...m, content: (text ? `${text}\n\n` : "") + prompt }
+      messages[i] = { ...m, content: (text ? `${text}\n\n` : "") + block }
     }
     return messages
   }
-  messages.push({ role: "user", content: prompt })
+  messages.push({ role: "user", content: block })
   return messages
 }
 
