@@ -734,7 +734,8 @@ test("parseBridgedToolCalls：混合形状 JSON + 第二个 DSML parameter（脱
   const { calls } = parseBridgedToolCalls(MIXED_SHAPE)
   assert.equal(calls.length, 1)
   assert.equal(calls[0].name, "Bash")
-  assert.deepEqual(calls[0].arguments, { command: "git diff --stat main..demo" })
+  // 第二个 DSML parameter 现在也会并进唯一调用（issue #35 审阅：orphan parameter 出口统一合并）
+  assert.deepEqual(calls[0].arguments, { command: "git diff --stat main..demo", description: "对比分支改动范围" })
 })
 
 test("流式：属性式块跨片还原（脱敏实拍）", async () => {
@@ -774,7 +775,7 @@ test("流式：混合形状（脱敏实拍）中途还原，正文不残留 para
   out += ex.flush()
   const { calls } = ex.take()
   assert.equal(calls.length, 1)
-  assert.deepEqual(calls[0].arguments, { command: "git diff --stat main..demo" })
+  assert.deepEqual(calls[0].arguments, { command: "git diff --stat main..demo", description: "对比分支改动范围" })
   assert.ok(!out.includes("对比分支"), `正文不应残留第二个 parameter 的值: ${JSON.stringify(out)}`)
 })
 
@@ -1500,21 +1501,43 @@ test("parseBridgedToolCalls：属性式与 JSON 多层 arguments 套壳循环拆
 
 test("parseBridgedToolCalls：schema 里真实声明的 arguments 参数不拆（issue #35 防误伤）", async () => {
   const { parseBridgedToolCalls } = await import("../src/marvis/tool-bridge.mjs")
+  // 虚拟工具：用户工具自己声明了一个名为 arguments 的参数（不是桥接层的壳）
   const tools = [{
     type: "function",
     function: {
-      name: "invoke_mcp_tool",
+      name: "custom_proxy",
       parameters: {
         type: "object",
-        properties: { tool_name: { type: "string" }, arguments: { type: "object" } },
-        required: ["tool_name", "arguments"],
+        properties: { target: { type: "string" }, arguments: { type: "object" } },
+        required: ["target", "arguments"],
       },
     },
   }]
-  const raw = '<tool_call>{"name":"invoke_mcp_tool","arguments":{"tool_name":"read","arguments":{"path":"/tmp/demo/a.txt"}}}</tool_call>'
+  const raw = '<tool_call>{"name":"custom_proxy","arguments":{"target":"read","arguments":{"path":"/tmp/demo/a.txt"}}}</tool_call>'
   const { calls } = parseBridgedToolCalls(raw, tools)
   assert.equal(calls.length, 1)
-  assert.deepEqual(calls[0].arguments, { tool_name: "read", arguments: { path: "/tmp/demo/a.txt" } })
+  assert.deepEqual(calls[0].arguments, { target: "read", arguments: { path: "/tmp/demo/a.txt" } })
+})
+
+test("parseBridgedToolCalls：tools 声明了但不带 properties 时按无 schema 处理（issue #35 审阅）", async () => {
+  const { parseBridgedToolCalls } = await import("../src/marvis/tool-bridge.mjs")
+  const tools = [{ type: "function", function: { name: "freeform", parameters: { type: "object" } } }]
+  // 无 properties：input / args / parameters 都不是可信壳键，不拆
+  const rawInput = '<tool_call>{"name":"freeform","arguments":{"input":{"a":1}}}</tool_call>'
+  assert.deepEqual(parseBridgedToolCalls(rawInput, tools).calls[0].arguments, { input: { a: 1 } })
+  // 原口径的单键 arguments 仍然拆
+  const rawArgs = '<tool_call>{"name":"freeform","arguments":{"arguments":{"a":1}}}</tool_call>'
+  assert.deepEqual(parseBridgedToolCalls(rawArgs, tools).calls[0].arguments, { a: 1 })
+})
+
+test("parseBridgedToolCalls：<tool invoke ...> 开标签 + DSML parameter 块的参数合并（issue #35 审阅）", async () => {
+  const { parseBridgedToolCalls } = await import("../src/marvis/tool-bridge.mjs")
+  const raw = '<tool invoke name="Bash"><｜DSML｜ parameter name="command" string="true">echo hi</｜DSML｜ parameter></｜DSML｜ invoke>'
+  const { calls, rest } = parseBridgedToolCalls(raw)
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].name, "Bash")
+  assert.deepEqual(calls[0].arguments, { command: "echo hi" })
+  assert.equal(rest, "")
 })
 
 test("parseBridgedToolCalls：半拆多键形态（arguments + 其它参数）按 schema 也拆壳（issue #35）", async () => {

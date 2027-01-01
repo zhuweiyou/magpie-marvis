@@ -692,7 +692,8 @@ const ARG_SHELL_MAX_DEPTH = 4
  *
  * @param {object} args 原始参数对象
  * @param {((k: string) => boolean) | null} schemaHasParam 目标工具是否声明了同名参数；
- *   null = 拿不到 schema（未传本轮 tools），此形态只在 args 只有一个键时才拆，避免误拆混合参数
+ *   null = 无可信 schema（未传本轮 tools / 工具未声明任何 properties），此形态只按
+ *   原口径拆「单键 arguments」，避免误拆 input / args / parameters 等真实参数
  * @returns {object} 拆壳后的参数对象（拆不动时原样返回）
  */
 function unwrapArgumentsShell(args, schemaHasParam) {
@@ -704,9 +705,10 @@ function unwrapArgumentsShell(args, schemaHasParam) {
     let next = null
     for (const k of keys) {
       if (!ARG_ATTR_KEYS.has(k)) continue
-      // 有 schema：只拆 schema 没声明的壳键（多键混合的半拆形态也能拆）；
-      // 无 schema：只敢拆单键，避免把合法的混合参数误拆。
-      if (schemaHasParam ? schemaHasParam(k) : keys.length !== 1) continue
+      // 有 schema：拆 schema 没声明的 ARG_ATTR_KEYS 壳键（多键混合的半拆形态也能拆）；
+      // 无 schema：只拆原口径的单键 arguments，避免误拆合法参数。
+      const allowed = schemaHasParam ? !schemaHasParam(k) : keys.length === 1 && k === "arguments"
+      if (!allowed) continue
       const raw = cur[k]
       const inner = typeof raw === "string" ? parseJsonLoose(raw) : raw
       if (!inner || typeof inner !== "object" || Array.isArray(inner)) continue
@@ -881,7 +883,7 @@ function parseDsmlClassic(text) {
  */
 export function parseDsmlInvokes(text, tools) {
   const src = typeof text === "string" ? text : ""
-  if (!src || !(src.includes("｜") || src.includes("<|")) || !src.includes("<")) return { calls: [], rest: src }
+  if (!src || !(src.includes("｜") || src.includes("<|")) || !src.includes("<")) return { calls: [], rest: src, orphanParams: [] }
   const types = schemaTypeMap(tools)
   // 经典原生格式（tool▁call begin/end + «» 载荷）先解析
   const classic = parseDsmlClassic(src)
@@ -902,20 +904,21 @@ export function parseDsmlInvokes(text, tools) {
     return ""
   })
   // 孤立的 parameter 块（<…｜… parameter name="X" …>值</…｜… parameter>）：
-  // 开标签被 <tool_call>{JSON} 顶替时 invoke 块整体匹配不上，但 parameter 块仍携带
-  // 同一调用的其余参数（2027-01-01 实拍：description 透成正文）。有调用可归属时并进去。
+  // 开标签被 <tool_call>{JSON} / <tool invoke ...> 顶替时 invoke 块整体匹配不上，
+  // 但 parameter 块仍携带同一调用的其余参数（2027-01-01 实拍：description 透成正文）。
+  // 这里只收集并剥掉标记；归属合并放到 parseBridgedToolCalls 出口对全部 calls 统一做
+  // （否则会漏掉属性式 / JSON 等其它路径已解析出的唯一调用，issue #35 审查发现）。
   // ⚠ 必须在 DSML_MARK_RE 之前：标记剥掉后值就成了普通正文，归属信息丢失。
+  const orphanParams = []
   const orphanParam = new RegExp(DSML_PARAM_RE.source, "g")
   orphanParam.lastIndex = 0
   rest = rest.replace(orphanParam, (whole, paramName, attrs, value) => {
-    // 只在恰好一个可归属调用时合并，避免归错对象
-    if (calls.length !== 1 || calls[0].arguments[paramName] !== undefined) return ""
-    calls[0].arguments[paramName] = coerceDsmlValue(value, attrs, types.get(calls[0].name)?.get(paramName) || "")
+    orphanParams.push([paramName, attrs, value])
     return ""
   })
   // 残余的孤立标记（calls begin/end、parameter 闭合残片、sep 等）剥掉，正文保留
   rest = rest.replace(DSML_MARK_RE, "")
-  return { calls, rest: rest.replace(/\n{3,}/g, "\n\n").trim() }
+  return { calls, rest: rest.replace(/\n{3,}/g, "\n\n").trim(), orphanParams }
 }
 
 /** 从 openBrace 处的 '{' 起做括号配对（跳过字符串字面量），返回对象结束后的下标；配不上返回 -1 */
@@ -1041,7 +1044,7 @@ function extractToolBlocks(src, calls) {
     const after = close.index + close.length
     // 先按 JSON 载荷解析；解析不出且为标准 <tool_call …> / 杂交 <tool invoke …> 再看属性式（参数全在开标签属性里）
     let call = parseCallPayload(src.slice(bodyStart, bodyEnd))
-    if (!call && open.attrs.length > 0 && ATTR_TOOL_HEAD_RE.test(src.slice(lt))) {
+    if (!call && open.attrs.length > 0 && ATTR_TOOL_HEAD_RE.test(src.slice(lt, lt + 16))) {
       call = parseAttributeToolCall(src, lt)
     }
     if (!call) {
@@ -1253,23 +1256,43 @@ export function parseBridgedToolCalls(text, tools) {
   const src = typeof text === "string" ? text : ""
   if (!src) return { calls: [], rest: src }
   const calls = []
+  const orphanParams = []
   let rest = extractToolBlocks(src, calls)
   // 模型以 <tool_call>{...} 开头却没用 </tool_call> 收尾（实测是换成了 DSML 闭尾或混合 DSML parameter）
   rest = extractUnclosedToolCalls(rest, calls, tools)
   if ((rest.includes("｜") || rest.includes("<|")) && rest.includes("<")) {
     const dsml = parseDsmlInvokes(rest, tools)
     calls.push(...dsml.calls)
+    orphanParams.push(...(dsml.orphanParams ?? []))
     rest = dsml.rest
   }
   // 孤立闭合标签（未配对的 </tool_call> 及小写变体）从正文剥掉
   rest = stripOrphanCloseTags(rest)
+  // 孤立的 DSML parameter 块：归属合并放到这里统一做（issue #35 审查）。
+  // 只在恰好一个可归属调用时合并，避免归错对象；此前只在 parseDsmlInvokes 内部对
+  // 它自己解析出的 calls 合并，会漏掉属性式 / JSON 等其它路径已解析出的唯一调用
+  // （实拍：<tool invoke name="Bash"> + DSML parameter 块 → 参数被剥掉却没并进 call）。
+  let known = filterKnownToolNames(calls, tools)
+  if (calls.length === 1 && known.length === 1 && orphanParams.length > 0) {
+    const target = known[0]
+    const types = schemaTypeMap(tools)
+    let merged = null
+    for (const [paramName, attrs, value] of orphanParams) {
+      if ((merged ?? target.arguments)[paramName] !== undefined) continue
+      if (!merged) merged = { ...target.arguments }
+      merged[paramName] = coerceDsmlValue(value, attrs, types.get(target.name)?.get(paramName) || "")
+    }
+    if (merged) known = [{ ...target, arguments: merged }, ...known.slice(1)]
+  }
   // 出口统一拆壳（issue #35）：JSON / 属性式 / DSML / classic / hybrid 全部路径都过这里。
-  // 出口是唯一能同时看到 calls 与 tools schema 的位置：schema 里真实声明了同名参数的
-  // （如打包工具 invoke_mcp_tool 的 arguments）不拆，其余壳键循环拆到真参数对象。
+  // 出口是唯一能同时看到 calls 与 tools schema 的位置：schema 里真实声明了同名参数
+  // （如用户工具自己有名为 arguments 的参数）的不拆，其余壳键循环拆到真参数对象。
   const paramNames = schemaParamNames(tools)
-  const outCalls = filterKnownToolNames(calls, tools).map((c) => {
+  const outCalls = known.map((c) => {
     const params = paramNames.get(c.name)
-    const args = unwrapArgumentsShell(c.arguments, params ? (k) => params.has(k) : null)
+    // properties 为空 / 缺失视同无 schema（保守：只按原口径拆单键 arguments）
+    const schemaHasParam = params && params.size > 0 ? (k) => params.has(k) : null
+    const args = unwrapArgumentsShell(c.arguments, schemaHasParam)
     return args === c.arguments ? c : { ...c, arguments: args }
   })
   // 没剥掉任何东西（rest === src）时原样返回正文：不做 trim / 空行压缩，
