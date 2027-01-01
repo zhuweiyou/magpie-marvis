@@ -41,7 +41,7 @@ function body(extra = {}) {
   }
 }
 
-async function withHarness(reply, run, makeBody = body) {
+async function withHarness(reply, run, makeBody = body, url = "https://example.test/v1/chat/completions") {
   const dir = mkdtempSync(join(tmpdir(), "marvis-loader-test-"))
   const oldFetch = globalThis.fetch
   const oldConfig = process.env.MAGPIE_CONFIG
@@ -57,7 +57,7 @@ async function withHarness(reply, run, makeBody = body) {
   try {
     const factory = loaderHook(makeInput(), {})
     const hooks = await factory(async () => AUTH)
-    const response = await hooks.fetch("https://example.test/v1/chat/completions", {
+    const response = await hooks.fetch(url, {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify(makeBody()),
@@ -1318,5 +1318,156 @@ test("loader：tool_choice:none 的流式响应——块被吞掉但不产出 to
     assert.equal(finish, "stop", "finish_reason 不得被改写成 tool_calls")
     assert.ok(!content.includes("<tool_call>"), "协议块不应透成正文")
   }, toolsBody)
+})
+
+test("parseBridgedToolCalls & applyBridgeCalls：没有工具块时不改写正文（不 trim / 不压空行）", async () => {
+  const { parseBridgedToolCalls, applyBridgeCalls } = await import("../src/marvis/tool-bridge.mjs")
+  const raw = "第一段\n\n\n第二段   "
+  const parsed = parseBridgedToolCalls(raw)
+  assert.equal(parsed.rest, raw, "无块正文应原样返回，不得 trim / 压缩空行")
+  const json = { choices: [{ index: 0, finish_reason: "stop", message: { role: "assistant", content: raw } }] }
+  const r = applyBridgeCalls(json, { dropCalls: true })
+  assert.equal(r.changed, false, "没有剥掉任何东西时不应改写响应体")
+  assert.equal(json.choices[0].message.content, raw)
+})
+
+test("applyBridgeCalls：白名单滤掉未知工具名后，非流式也要剥掉协议块（不残留原文）", async () => {
+  const { applyBridgeCalls } = await import("../src/marvis/tool-bridge.mjs")
+  const tools = [{ type: "function", function: { name: "read", parameters: { type: "object", properties: {} } } }]
+  const json = {
+    choices: [{ index: 0, finish_reason: "stop", message: { role: "assistant", content: '好的\n<tool_call>{"name":"ghost","arguments":{}}</tool_call>' } }],
+  }
+  const r = applyBridgeCalls(json, { tools })
+  assert.equal(r.calls, 0)
+  assert.equal(r.changed, true, "块被剥掉也算改动（要重写响应体）")
+  assert.equal(json.choices[0].message.content, "好的")
+  assert.equal(json.choices[0].message.tool_calls, undefined)
+  assert.equal(json.choices[0].finish_reason, "stop")
+  // 整段只有未知工具块：content 归 null，不留协议原文
+  const only = { choices: [{ index: 0, finish_reason: "stop", message: { role: "assistant", content: '<tool_call>{"name":"ghost","arguments":{}}</tool_call>' } }] }
+  const r2 = applyBridgeCalls(only, { tools })
+  assert.equal(r2.calls, 0)
+  assert.equal(r2.changed, true)
+  assert.equal(only.choices[0].message.content, null)
+})
+
+test("loader：非流式未知工具名——白名单挡掉调用，content 不残留协议块", async () => {
+  const toolsBody = () => ({
+    model: MODEL,
+    messages: [{ role: "user", content: "hi" }],
+    tools: [{ type: "function", function: { name: "read", description: "读", parameters: { type: "object", properties: {} } } }],
+    tool_choice: "auto",
+  })
+  const reply = {
+    choices: [{ index: 0, finish_reason: "stop", message: { role: "assistant", content: '好的\n<tool_call>{"name":"ghost","arguments":{}}</tool_call>' } }],
+  }
+  await withHarness(() => new Response(JSON.stringify(reply), { status: 200, headers: { "content-type": "application/json" } }), async ({ response }) => {
+    const json = await response.json()
+    const msg = json.choices[0].message
+    assert.equal(msg.tool_calls, undefined, "未知工具名不得还原成可执行调用")
+    assert.equal(msg.content, "好的")
+    assert.ok(!String(msg.content ?? "").includes("<tool_call"), "协议原文不得残留")
+    assert.equal(json.choices[0].finish_reason, "stop")
+  }, toolsBody)
+})
+
+test("loader：非流式 tool_choice:none + 响应含工具块——块被剥掉且不产出 tool_calls", async () => {
+  const toolsBody = () => ({
+    model: MODEL,
+    messages: [{ role: "user", content: "hi" }],
+    tools: [{ type: "function", function: { name: "read", description: "读", parameters: { type: "object", properties: { p: { type: "string" } } } } }],
+    tool_choice: "none",
+  })
+  const reply = {
+    choices: [{ index: 0, finish_reason: "stop", message: { role: "assistant", content: '<tool_call>{"name":"read","arguments":{"p":"/a"}}</tool_call>' } }],
+  }
+  await withHarness(() => new Response(JSON.stringify(reply), { status: 200, headers: { "content-type": "application/json" } }), async ({ response }) => {
+    const json = await response.json()
+    const msg = json.choices[0].message
+    assert.equal(msg.tool_calls, undefined, "tool_choice:none 不得产出可执行调用")
+    assert.equal(msg.content, null, "块被剥掉后没有正文")
+    assert.equal(json.choices[0].finish_reason, "stop", "finish_reason 不得被改写成 tool_calls")
+  }, toolsBody)
+})
+
+test("loader：tool_choice:none 流式中途块（先说一句话再吐块）——块被吞、无 tool_calls 帧", async () => {
+  const toolsBody = () => ({
+    model: MODEL,
+    messages: [{ role: "user", content: "hi" }],
+    tools: [{ type: "function", function: { name: "read", description: "读", parameters: { type: "object", properties: { p: { type: "string" } } } } }],
+    tool_choice: "none",
+    stream: true,
+  })
+  const chunk = (delta, finish = null) => ({
+    id: "x", object: "chat.completion.chunk", model: "m",
+    choices: [{ index: 0, delta, finish_reason: finish }],
+  })
+  const block = '<tool_call>{"name":"read","arguments":{"p":"/a"}}</tool_call>'
+  let src = "data: " + JSON.stringify(chunk({ content: "好的，我来看看。" })) + "\n\n"
+  for (let i = 0; i < block.length; i += 5) {
+    src += "data: " + JSON.stringify(chunk({ content: block.slice(i, i + 5) })) + "\n\n"
+  }
+  src += "data: " + JSON.stringify(chunk({}, "stop")) + "\n\n" + "data: [DONE]\n\n"
+  await withHarness(() => new Response(src, { status: 200, headers: { "content-type": "text/event-stream" } }), async ({ response }) => {
+    const text = await response.text()
+    const found = []
+    let finish = null
+    let content = ""
+    for (const line of text.split("\n")) {
+      if (!line.startsWith("data:")) continue
+      const p = line.slice(5).trim()
+      if (!p || p === "[DONE]") continue
+      const d = JSON.parse(p)
+      const ch = d.choices?.[0]
+      if (ch?.finish_reason) finish = ch.finish_reason
+      if (typeof ch?.delta?.content === "string") content += ch.delta.content
+      for (const tc of ch?.delta?.tool_calls ?? []) found.push(tc)
+    }
+    assert.equal(found.length, 0, "tool_choice:none 不得产出可执行调用")
+    assert.equal(finish, "stop")
+    assert.ok(content.includes("好的，我来看看。"), "块前正文照常下发")
+    assert.ok(!content.includes("<tool_call"), "块不应透成正文")
+  }, toolsBody)
+})
+
+test("loader：Anthropic 形态 tool_choice:{type:none}——顶层 system 也不注入协议", async () => {
+  const anthropicBody = () => ({
+    model: MODEL,
+    max_tokens: 128,
+    system: "自定义 persona",
+    messages: [{ role: "user", content: "hi" }],
+    tools: [{ name: "read", description: "读", input_schema: { type: "object", properties: {} } }],
+    tool_choice: { type: "none" },
+  })
+  // 对照组：同一请求体在 auto 下会走「追加到最后一条 user」的协议注入
+  const { buildBridgeBody } = await import("../src/marvis/tool-bridge.mjs")
+  const auto = buildBridgeBody({ ...anthropicBody(), tool_choice: { type: "auto" } }, {})
+  assert.match(auto.messages[auto.messages.length - 1].content, /【工具调用协议】/)
+  await withHarness(() => new Response("{}", { status: 200, headers: { "content-type": "application/json" } }), async ({ calls }) => {
+    const parsed = JSON.parse(calls[0].body)
+    assert.equal(parsed.tools, undefined)
+    assert.equal(parsed.tool_choice, undefined)
+    const all = parsed.messages.map((m) => (typeof m.content === "string" ? m.content : "")).join("\n")
+    assert.doesNotMatch(all, /【工具调用协议】/, "Anthropic 形态 none 也不得注入协议")
+    assert.doesNotMatch(String(parsed.system ?? ""), /【工具调用协议】/)
+  }, anthropicBody, "https://example.test/v1/messages")
+})
+
+test("loader：Responses 形态 tool_choice:none——不注入协议、删 tools", async () => {
+  const responsesBody = () => ({
+    model: MODEL,
+    instructions: "自定义 persona",
+    messages: [{ role: "user", content: "hi" }],
+    tools: [{ type: "function", function: { name: "read", description: "读", parameters: { type: "object", properties: {} } } }],
+    tool_choice: "none",
+  })
+  await withHarness(() => new Response("{}", { status: 200, headers: { "content-type": "application/json" } }), async ({ calls }) => {
+    const parsed = JSON.parse(calls[0].body)
+    assert.equal(parsed.tools, undefined)
+    assert.equal(parsed.tool_choice, undefined)
+    const all = parsed.messages.map((m) => (typeof m.content === "string" ? m.content : "")).join("\n")
+    assert.doesNotMatch(all, /【工具调用协议】/)
+    assert.doesNotMatch(String(parsed.instructions ?? ""), /【工具调用协议】/)
+  }, responsesBody, "https://example.test/v1/responses")
 })
 

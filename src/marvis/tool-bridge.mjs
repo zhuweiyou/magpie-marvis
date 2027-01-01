@@ -1186,7 +1186,11 @@ export function parseBridgedToolCalls(text, tools) {
   }
   // 孤立闭合标签（未配对的 </tool_call> 及小写变体）从正文剥掉
   rest = stripOrphanCloseTags(rest)
-  return { calls: filterKnownToolNames(calls, tools), rest: rest.replace(/\n{3,}/g, "\n\n").trim() }
+  const outCalls = filterKnownToolNames(calls, tools)
+  // 没剥掉任何东西（rest === src）时原样返回正文：不做 trim / 空行压缩，
+  // 否则 dropCalls 会把「没有工具块的普通文本」也改写一遍（无端 changed）。
+  if (rest === src) return { calls: outCalls, rest: src }
+  return { calls: outCalls, rest: rest.replace(/\n{3,}/g, "\n\n").trim() }
 }
 
 /**
@@ -1253,8 +1257,9 @@ export function applyBridgeCalls(json, opts = {}) {
     // 传 tools：误解析出的未知工具名要被白名单挡掉（见 filterKnownToolNames）
     const { calls, rest } = parseBridgedToolCalls(msg.content, opts.tools)
     if (!calls.length) {
-      // 没有可还原的调用：dropCalls 场景下仍要把泄漏的标记残片剥掉，避免进历史被模仿
-      if (opts.dropCalls && rest !== msg.content) {
+      // 没有可还原的调用，但块 / 标记被剥掉了（白名单滤掉的未知工具名、dropCalls 场景）：
+      // 协议原文不能透给客户端，也不能进历史被模仿。流式路径同样会吞掉块，这里保持一致。
+      if (rest !== msg.content) {
         msg.content = rest || null
         changed = true
       }
