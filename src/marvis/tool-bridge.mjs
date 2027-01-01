@@ -1189,6 +1189,8 @@ export function parseBridgedToolCalls(text, tools) {
   const outCalls = filterKnownToolNames(calls, tools)
   // 没剥掉任何东西（rest === src）时原样返回正文：不做 trim / 空行压缩，
   // 否则 dropCalls 会把「没有工具块的普通文本」也改写一遍（无端 changed）。
+  // ⚠ 确实剥掉了块时下面仍会 trim / 压空行：流式「中途块」路径的正文是分片直通的，
+  //   无法事后归一，同一回答两种形态下块周围的空白可能略有差异（语义无影响，已知差异，不统一）。
   if (rest === src) return { calls: outCalls, rest: src }
   return { calls: outCalls, rest: rest.replace(/\n{3,}/g, "\n\n").trim() }
 }
