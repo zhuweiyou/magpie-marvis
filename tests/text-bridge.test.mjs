@@ -107,6 +107,23 @@ test("prepareTextBridgeRequest：历史 tool_calls / tool 结果摊平成文本"
   assert.equal(out.messages[5].content, "继续")
 })
 
+test("prepareTextBridgeRequest：parallel_tool_calls / functions / function_call / stream_options 一并删除", () => {
+  const json = {
+    model: MODEL,
+    messages: [{ role: "user", content: "hi" }],
+    tools: [TOOL_READ],
+    parallel_tool_calls: false,
+    functions: [{}],
+    function_call: "auto",
+    stream_options: { include_usage: true },
+  }
+  const out = prepareTextBridgeRequest(json)
+  assert.equal(out.parallel_tool_calls, undefined)
+  assert.equal(out.functions, undefined)
+  assert.equal(out.function_call, undefined)
+  assert.equal(out.stream_options, undefined)
+})
+
 test("prepareTextBridgeRequest：tool_choice:none 不注入协议文本，仍删 tools", () => {
   const json = {
     model: MODEL,

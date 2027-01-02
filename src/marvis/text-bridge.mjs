@@ -332,7 +332,12 @@ export function prepareTextBridgeRequest(json) {
 
   const out = { ...json, messages }
   delete out.tools
-  if (out.tool_choice !== undefined) delete out.tool_choice
+  delete out.tool_choice
+  // 旧 buildBridgeBody 一并删掉的字段（上游不接受）
+  delete out.parallel_tool_calls
+  delete out.functions
+  delete out.function_call
+  delete out.stream_options
   return out
 }
 
