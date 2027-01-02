@@ -182,9 +182,10 @@ export function loaderHook(input, options = {}) {
         const isImageRequest = /\/images\/(?:generations|edits)\b/.test(url)
 
         // 非补全请求（/models 之类）原样放行 —— 上游没有这个端点，交给上层兜底。
-        // 三种补全协议都要进来：/chat/completions、/messages（Anthropic）、/responses，
-        // 否则那两种协议下的 system 处理会漏。
-        if (!isImageRequest && !/\/(?:chat\/completions|messages|responses)\b(?!\/)/.test(url)) {
+        // 插件向 magpie 声明的是 openai-compatible SDK，补全统一走 /chat/completions；
+        // Anthropic /v1/messages、Responses /v1/responses 由 magpie 网关在调插件前就
+        // 翻译成 chat 形态（2027-01-02 实测），插件不需要再认那两个路径。
+        if (!isImageRequest && !/\/chat\/completions\b(?!\/)/.test(url)) {
           return fetch(target, init)
         }
 
