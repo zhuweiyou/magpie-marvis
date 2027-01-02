@@ -56,6 +56,21 @@ const TOOL_BASH = {
     },
   },
 }
+const TOOL_RUN_CODE = {
+  type: "function",
+  function: {
+    name: "run_code",
+    description: "跑代码",
+    parameters: {
+      type: "object",
+      properties: {
+        code: { type: "string" },
+        description: { type: "string" },
+      },
+      required: ["code", "description"],
+    },
+  },
+}
 
 // ---------------------------------------------------------------------------
 // 请求侧：prepareTextBridgeRequest
@@ -735,6 +750,73 @@ test("restoreTextBridgeCompletion：无外层壳的裸 <parameter> 块也能还�
 })
 
 // ---------------------------------------------------------------------------
+// 无 <tool_call> 外壳的裸参数 JSON（issue #56 实拍 1）
+// ---------------------------------------------------------------------------
+
+const BARE_JSON_SHOT =
+  String.raw`{"code":"const r=await tools.pwsh({description:'List dsh-m lib files and sizes',command:\"Get-ChildItem -Recurse -Force '...' | Select-Object FullName,Length | Format-Table -AutoSize\"}); inspect(r.stdout.text);\nconst g=await tools.grep({...}); inspect(g.matches?.slice(0,60));","description":"Locate community catalog logic in dsh-m"}`
+
+test("extractTextBridgeCalls：整条回复为裸参数 JSON 且键集/类型精确匹配时还原（issue #56 实拍 1）", () => {
+  const { text, calls } = extractTextBridgeCalls(BARE_JSON_SHOT, [TOOL_BASH, TOOL_RUN_CODE])
+  assert.equal(text, "")
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].name, "run_code")
+  assert.equal(calls[0].arguments.description, "Locate community catalog logic in dsh-m")
+  assert.ok(calls[0].arguments.code.startsWith("const r=await tools.pwsh"))
+  assert.ok(calls[0].arguments.code.includes("\nconst g=await tools.grep"))
+})
+
+test("extractTextBridgeCalls：裸参数 JSON 兜底严格限制，不误伤普通 JSON / 正文", () => {
+  const cases = [
+    ["夹在正文里", "先说明一下：\n" + BARE_JSON_SHOT],
+    ["正文后面还有内容", BARE_JSON_SHOT + "\n以上"],
+    ["键集多一个", '{"code":"x","description":"y","extra":1}'],
+    ["缺必填项", '{"code":"x"}'],
+    ["类型不符", '{"code":123,"description":"y"}'],
+    ["非严格 JSON", "{code:'x',description:'y'}"],
+  ]
+  for (const [label, src] of cases) {
+    const { text, calls } = extractTextBridgeCalls(src, [TOOL_BASH, TOOL_RUN_CODE])
+    assert.equal(calls.length, 0, label)
+    assert.equal(text, src, label)
+  }
+
+  // 两个工具 schema 完全相同 → 无法唯一确定，不还原
+  const twin = { type: "function", function: { name: "run_code_2", parameters: TOOL_RUN_CODE.function.parameters } }
+  const r = extractTextBridgeCalls(BARE_JSON_SHOT, [TOOL_RUN_CODE, twin])
+  assert.equal(r.calls.length, 0)
+
+  // 没传 tools 无法匹配 schema → 不还原
+  assert.equal(extractTextBridgeCalls(BARE_JSON_SHOT).calls.length, 0)
+})
+
+test("restoreTextBridgeCompletion：整条裸参数 JSON 还原成 tool_calls（issue #56 实拍 1）", () => {
+  const json = {
+    choices: [{ index: 0, finish_reason: "stop", message: { role: "assistant", content: BARE_JSON_SHOT } }],
+  }
+  const out = restoreTextBridgeCompletion(json, [TOOL_BASH, TOOL_RUN_CODE])
+  assert.equal(out.choices[0].finish_reason, "tool_calls")
+  assert.equal(out.choices[0].message.content, null)
+  assert.equal(out.choices[0].message.tool_calls.length, 1)
+  assert.equal(out.choices[0].message.tool_calls[0].function.name, "run_code")
+})
+
+test("prepareTextBridgeRequest：协议文本明确要求标准 <tool_call> JSON 格式，禁止裸 JSON / 字段描述 / 残缺片段", () => {
+  const out = prepareTextBridgeRequest({
+    model: MODEL,
+    messages: [{ role: "user", content: "hi" }],
+    tools: [TOOL_RUN_CODE],
+  })
+  const intro = out.messages[1].content
+  assert.match(intro, /<tool_call>\{"name":"<tool_name>","arguments":\{\}\}<\/tool_call>/)
+  assert.match(intro, /exactly two keys/)
+  assert.match(intro, /no Markdown code fence/)
+  assert.match(intro, /Tool call format reminder/)
+  assert.match(intro, /bare arguments JSON object/)
+  assert.match(intro, /partial JSON fragment/)
+})
+
+// ---------------------------------------------------------------------------
 // 对齐 0.20.15：出口统一拆壳 / hybrid 优先 / 正文空白 / 工具结果名
 // ---------------------------------------------------------------------------
 
@@ -1394,6 +1476,10 @@ test("extractTextBridgeCalls：<toolcall> 变体与 PowerShell 裸双引号脱�
   const incomplete = '<toolcall>{"command":"echo demo"'
   const inferred = extractTextBridgeCalls(incomplete, [TOOL_POWERSHELL, TOOL_READ])
   assert.deepEqual(inferred.calls, [{ name: "PowerShell", arguments: { command: "echo demo" } }])
+  const fenced = "```xml\n" + POWERSHELL_SAMPLE + "\n```"
+  assert.deepEqual(extractTextBridgeCalls(fenced, [TOOL_POWERSHELL]), { text: fenced, calls: [] })
+  const chinese = "“" + POWERSHELL_SAMPLE + "”"
+  assert.deepEqual(extractTextBridgeCalls(chinese, [TOOL_POWERSHELL]), { text: chinese, calls: [] })
   const quoted = "'" + POWERSHELL_SAMPLE + "'"
   assert.deepEqual(extractTextBridgeCalls(quoted, [TOOL_POWERSHELL]), { text: quoted, calls: [] })
   const { text, calls } = extractTextBridgeCalls(POWERSHELL_SAMPLE, [TOOL_POWERSHELL])
@@ -1422,6 +1508,7 @@ test("extractTextBridgeCalls：<toolcall> 变体与 PowerShell 裸双引号脱�
 
 test("extractTextBridgeCalls：schema 外键、重复键与伪装键一律拒绝猜测", () => {
   const cases = [
+    '<toolcall>{"name":"PowerShell","arguments":{"description":"echo "a""}}</toolcall>',
     '<toolcall>{"name":"PowerShell","arguments":{"command":"echo "a", "description": "y" end"}}</toolcall>',
     String.raw`<toolcall>{"name":"PowerShell","arguments":{"command":"echo "a"","extr\u0061":"two"}}</toolcall>`,
     '<toolcall>{"name":"PowerShell","arguments":{"command":"echo "a"","timeout":true}}</toolcall>',
@@ -1485,6 +1572,10 @@ test("restoreTextBridgeResponse：脱敏样本跨 chunk 切开标签与参数仍
     return collectSseFrames(src, { tools: [TOOL_POWERSHELL] })
   }
   const quoted = "示例：'" + POWERSHELL_SAMPLE + "'"
+  const fenced = "示例：\n```xml\n" + POWERSHELL_SAMPLE + "\n```"
+  const literal = await stream(fenced)
+  assert.equal(literal.map((frame) => frame.delta?.content).join(""), fenced)
+  assert.ok(!literal.some((frame) => frame.delta?.tool_calls))
   const example = await stream(quoted)
   assert.equal(example.map((frame) => frame.delta?.content).join(""), quoted)
   assert.ok(!example.some((frame) => frame.delta?.tool_calls))
@@ -1848,6 +1939,18 @@ test("restoreTextBridgeResponse：流式属性式块 arguments 套整个调用�
   assert.deepEqual(JSON.parse(calls[0].function.arguments), { command: "ls", description: "d" })
   assert.equal(frames.find((c) => c?.finish_reason).finish_reason, "tool_calls")
   assert.equal(frames.map((c) => c?.delta?.content ?? "").join(""), "")
+})
+
+test("restoreTextBridgeResponse：流式整条裸参数 JSON 还原成 tool_calls 帧（issue #56 实拍 1）", async () => {
+  let src = ""
+  for (let i = 0; i < BARE_JSON_SHOT.length; i += 7) src += `data: ${sseChunk({ content: BARE_JSON_SHOT.slice(i, i + 7) })}\n\n`
+  src += `data: ${sseChunk({}, "stop")}\n\ndata: [DONE]\n\n`
+  const frames = await collectSseFrames(src, { tools: [TOOL_BASH, TOOL_RUN_CODE] })
+  const calls = frames.flatMap((c) => c?.delta?.tool_calls ?? [])
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].function.name, "run_code")
+  assert.equal(frames.map((c) => c?.delta?.content ?? "").join(""), "")
+  assert.equal(frames.find((c) => c?.finish_reason).finish_reason, "tool_calls")
 })
 
 // ---------------------------------------------------------------------------
