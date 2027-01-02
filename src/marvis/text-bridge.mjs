@@ -350,24 +350,77 @@ function argsOf(value) {
 
 const ARG_SHELL_DEPTH = 4
 
+/** 外壳上不算参数的保留键（工具名 / 包装键） */
+const SHELL_KEYS = new Set(["name", "tool_name", "tool", "function", "arguments", "args", "parameters", "input"])
+
+/** 某工具 schema 里声明的参数名判定函数；没有可用 schema 返回 null */
+function schemaHasParamFor(name, tools) {
+  if (!Array.isArray(tools)) return null
+  for (const tool of tools) {
+    const fn = toolFunction(tool)
+    const toolName = fn && typeof fn.name === "string" ? fn.name.trim() : ""
+    if (toolName !== name) continue
+    const schema = toolSchema(tool)
+    const props = schema && typeof schema.properties === "object" && schema.properties ? schema.properties : null
+    if (!props || Object.keys(props).length === 0) return null
+    return (k) => k in props
+  }
+  return null
+}
+
 /**
  * 拆「参数对象被再包一层」的壳（2027-01-02 实拍：模型把整个调用对象塞进了 arguments）：
  *   · {"name":"Bash","arguments":{...}}   → {...}
  *   · {"arguments":{...}}                 → {...}
- * 只有形状明确的壳才拆（键只有 name+arguments，或只有 arguments 单键），其余原样返回。
+ * 0.20.x 口径（v0.21.0 重写时丢了）：arguments/args/input/parameters 键都算壳键，
+ * 按本轮 tools 的 schema 判断——schema 里真声明了同名参数就不拆；拆的时候外层其余键
+ * 补缺（内层优先）。无 schema 时只拆形状明确的单键 arguments。
  */
-function unwrapArgumentShell(args) {
+function unwrapArgumentShell(args, schemaHasParam = null) {
   let cur = args
   for (let depth = 0; depth < ARG_SHELL_DEPTH; depth += 1) {
     if (!cur || typeof cur !== "object" || Array.isArray(cur)) break
     const keys = Object.keys(cur)
-    const shell =
+    if (keys.length === 0) break
+    let next = null
+
+    // 形状明确的壳：{name, arguments} 两键 / 单键 {arguments}
+    const shapeShell =
       (keys.length === 2 && typeof cur.name === "string" && "arguments" in cur) ||
       (keys.length === 1 && keys[0] === "arguments")
-    if (!shell) break
-    const inner = argsOf(cur.arguments)
-    if (!inner) break
-    cur = inner
+    if (shapeShell && !(schemaHasParam && schemaHasParam("arguments"))) {
+      const inner = argsOf(cur.arguments)
+      if (inner) next = inner
+    }
+
+    // 旧口径：ARG_ATTR_KEYS 壳键，schema 没声明同名参数才拆；外层其余键补缺
+    if (!next) {
+      for (const k of keys) {
+        if (!ARG_ATTR_KEYS.has(k)) continue
+        const allowed = schemaHasParam ? !schemaHasParam(k) : keys.length === 1 && k === "arguments"
+        if (!allowed) continue
+        const raw = cur[k]
+        let inner = raw
+        if (typeof raw === "string") {
+          try {
+            inner = parseJsonLoose(raw)
+          } catch {
+            inner = null
+          }
+        }
+        if (!inner || typeof inner !== "object" || Array.isArray(inner)) continue
+        const merged = { ...inner }
+        for (const [kk, vv] of Object.entries(cur)) {
+          if (kk === k || kk in merged) continue
+          merged[kk] = vv
+        }
+        next = merged
+        break
+      }
+    }
+
+    if (!next) break
+    cur = next
   }
   return cur
 }
@@ -690,19 +743,31 @@ function parseJsonLoose(src) {
 }
 
 function callFromJson(inner, tools) {
+  // 代码围栏包着的 JSON：```json {…} ```
+  let s = String(inner).trim()
+  s = s.replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/, "").trim()
   let parsed
   try {
-    parsed = parseJsonLoose(inner)
+    parsed = parseJsonLoose(s)
   } catch {
     return null
   }
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null
-  if (typeof parsed.name === "string" && parsed.name.trim() !== "") {
-    return { name: parsed.name.trim(), arguments: unwrapArgumentShell(argsOf(parsed.arguments ?? parsed.parameters)) }
+
+  const fn = parsed.function && typeof parsed.function === "object" ? parsed.function : parsed
+  const rawName = fn.name ?? parsed.tool_name ?? parsed.tool
+  if (typeof rawName === "string" && rawName.trim() !== "") {
+    const name = rawName.trim()
+    const args = argsOf(fn.arguments ?? fn.parameters ?? parsed.arguments ?? parsed.parameters)
+    // 参数散落外壳顶层（模型漏掉 arguments 包装 / 一半在外一半在内，2027-01-01 实拍）：
+    // 外壳键之外的顶层键补进参数，arguments 内的优先
+    for (const [k, v] of Object.entries(parsed)) {
+      if (SHELL_KEYS.has(k) || k in args) continue
+      args[k] = v
+    }
+    return { name, arguments: unwrapArgumentShell(args, schemaHasParamFor(name, tools)) }
   }
-  if (parsed.function && typeof parsed.function === "object" && typeof parsed.function.name === "string") {
-    return { name: parsed.function.name.trim(), arguments: unwrapArgumentShell(argsOf(parsed.function.arguments)) }
-  }
+
   // 无 name：模型直接把参数对象当块内容——按本轮 tools 的 schema 唯一匹配推断工具名
   const args = unwrapArgumentShell(argsOf(parsed))
   const name = inferToolName(args, tools)
@@ -893,6 +958,12 @@ function extractClosedToolBlocks(text, calls, tools) {
     // 先用字符串感知的括号配对找到 JSON 结束位置，再确认后面紧跟 </tool_call>。
     let p = afterOpen
     while (p < text.length && /\s/.test(text[p])) p += 1
+    // 代码围栏包着的 JSON：<tool_call>\n```json\n{…}\n```\n</tool_call>
+    const fence = /^```(?:json)?\s*/i.exec(text.slice(p, p + 16))
+    if (fence) {
+      p += fence[0].length
+      while (p < text.length && /\s/.test(text[p])) p += 1
+    }
     let close = -1
     let closeLen = 0
     if (text[p] === "{") {
@@ -900,6 +971,10 @@ function extractClosedToolBlocks(text, calls, tools) {
       if (end > 0) {
         let q = end
         while (q < text.length && /\s/.test(text[q])) q += 1
+        if (text.startsWith("```", q)) {
+          q += 3
+          while (q < text.length && /\s/.test(text[q])) q += 1
+        }
         const len = matchToolCloseAt(text, q)
         if (len > 0) {
           close = q
@@ -912,6 +987,22 @@ function extractClosedToolBlocks(text, calls, tools) {
           if (nextClose >= 0 && nextLen > 0 && callFromJson(text.slice(p, nextClose), tools)) {
             close = nextClose
             closeLen = nextLen
+          }
+        }
+      } else if (!afterQuote(text, open)) {
+        // 奇数裸引号失步兜底（0.20.x findToolCloseTag allowDesyncFallback）：
+        // 括号配对被引号失步带偏时，回退到闭合标签前的最后一个 `}` 再试
+        const nextClose = findToolClose(text, p)
+        const nextOpen = findToolOpen(text, p)
+        if (nextClose >= 0 && (nextOpen < 0 || nextClose < nextOpen)) {
+          const brace = text.lastIndexOf("}", nextClose)
+          if (brace >= p && /^\s*$/.test(text.slice(brace + 1, nextClose))) {
+            const call = callFromJson(text.slice(p, brace + 1), tools)
+            const len = call ? matchToolCloseAt(text, nextClose) : 0
+            if (len > 0) {
+              close = nextClose
+              closeLen = len
+            }
           }
         }
       }
@@ -1078,8 +1169,14 @@ function extractUnclosedToolBlocks(text, calls, tools) {
     out += text.slice(last, idx)
     calls.push(call)
     last = truncated ? text.length : end
-    // 块尾紧邻的幻觉闭合标签也一并吞掉（issue #41）
-    if (!truncated) last = skipOrphanCloseTag(text, last)
+    if (!truncated) {
+      // 代码围栏收尾 ``` 也吞掉（<tool_call>\n```json\n{…}\n```）
+      let q = last
+      while (q < text.length && /\s/.test(text[q])) q += 1
+      if (text.startsWith("```", q)) last = q + 3
+      // 块尾紧邻的幻觉闭合标签也一并吞掉（issue #41）
+      last = skipOrphanCloseTag(text, last)
+    }
     idx = findToolOpen(text, last)
   }
   if (last === 0) return text

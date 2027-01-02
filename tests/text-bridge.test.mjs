@@ -741,6 +741,92 @@ test("extractTextBridgeCalls：属性 + JSON body 合并（body 优先）", () =
   assert.equal(text, "")
 })
 
+// ---------------------------------------------------------------------------
+// JSON 载荷容错（0.20.x parseCallPayload 口径，v0.21.0 丢失）
+// ---------------------------------------------------------------------------
+
+test("extractTextBridgeCalls：tool_name / tool 顶层键别名也能识别", () => {
+  for (const key of ["tool_name", "tool"]) {
+    const src = `<tool_call>{"${key}":"Bash","arguments":{"command":"ls"}}</tool_call>`
+    const { text, calls } = extractTextBridgeCalls(src)
+    assert.equal(calls.length, 1, key)
+    assert.deepEqual(calls[0], { name: "Bash", arguments: { command: "ls" } }, key)
+    assert.equal(text, "", key)
+  }
+})
+
+test("extractTextBridgeCalls：参数散落外壳顶层时补进 arguments（arguments 内优先）", () => {
+  const tools = [
+    {
+      type: "function",
+      function: {
+        name: "Write",
+        parameters: {
+          type: "object",
+          properties: { file_path: { type: "string" }, content: { type: "string" } },
+        },
+      },
+    },
+  ]
+  const v1 = '<tool_call>{"name":"Write","file_path":"/tmp/a.py","arguments":{"content":"print(1)"}}</tool_call>'
+  const r1 = extractTextBridgeCalls(v1, tools)
+  assert.deepEqual(r1.calls[0].arguments, { file_path: "/tmp/a.py", content: "print(1)" })
+  const v2 = '<tool_call>{"name":"Write","file_path":"/tmp/a.py","content":"print(1)"}</tool_call>'
+  const r2 = extractTextBridgeCalls(v2, tools)
+  assert.deepEqual(r2.calls[0].arguments, { file_path: "/tmp/a.py", content: "print(1)" })
+  const v3 = '<tool_call>{"name":"W","file_path":"/outer","arguments":{"file_path":"/inner"}}</tool_call>'
+  assert.equal(extractTextBridgeCalls(v3).calls[0].arguments.file_path, "/inner")
+})
+
+test("extractTextBridgeCalls：多键 / args / input 壳按 schema 拆；schema 声明同名参数时不拆", () => {
+  const tools = [
+    {
+      type: "function",
+      function: {
+        name: "Bash",
+        parameters: { type: "object", properties: { command: { type: "string" }, description: { type: "string" } } },
+      },
+    },
+  ]
+  const multi = '<tool_call>{"name":"Bash","arguments":{"arguments":{"command":"ls"},"description":"d"}}</tool_call>'
+  const r1 = extractTextBridgeCalls(multi, tools)
+  assert.deepEqual(r1.calls[0].arguments, { command: "ls", description: "d" })
+  for (const key of ["args", "input", "parameters"]) {
+    const src = `<tool_call>{"name":"Bash","arguments":{"${key}":{"command":"ls"}}}</tool_call>`
+    const r = extractTextBridgeCalls(src, tools)
+    assert.deepEqual(r.calls[0].arguments, { command: "ls" }, key)
+  }
+  // schema 里真声明了 arguments 参数 → 是参数，不是壳
+  const echoTools = [
+    { type: "function", function: { name: "Echo", parameters: { type: "object", properties: { arguments: { type: "object" } } } } },
+  ]
+  const declared = '<tool_call>{"name":"Echo","arguments":{"arguments":{"x":1}}}</tool_call>'
+  assert.deepEqual(extractTextBridgeCalls(declared, echoTools).calls[0].arguments, { arguments: { x: 1 } })
+})
+
+test("extractTextBridgeCalls：```json 围栏包着的块也能还原（闭合 / 未闭合）", () => {
+  const closed = '<tool_call>\n```json\n{"name":"Bash","arguments":{"command":"ls"}}\n```\n</tool_call>'
+  const r1 = extractTextBridgeCalls(closed)
+  assert.equal(r1.calls.length, 1)
+  assert.deepEqual(r1.calls[0], { name: "Bash", arguments: { command: "ls" } })
+  assert.equal(r1.text, "")
+
+  const unclosed = '<tool_call>\n```json\n{"name":"Bash","arguments":{"command":"ls"}}\n```'
+  const r2 = extractTextBridgeCalls(unclosed)
+  assert.equal(r2.calls.length, 1)
+  assert.deepEqual(r2.calls[0], { name: "Bash", arguments: { command: "ls" } })
+  assert.equal(r2.text, "")
+})
+
+test("extractTextBridgeCalls：奇数裸引号失步兜底（cd \\\"C:/demo/proj\" && git status）", () => {
+  const src = String.raw`<tool_call>{"name":"Bash","arguments":{"command":"cd \"C:/demo/proj" && git status","description":"inspect"}}</tool_call>`
+  const { text, calls } = extractTextBridgeCalls(src)
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].arguments.command, 'cd "C:/demo/proj" && git status')
+  assert.equal(calls[0].arguments.description, "inspect")
+  assert.equal(text, "")
+})
+
 test("extractTextBridgeCalls：闭合块尾的幻觉闭合标签被吞掉（issue #41）", () => {
   const src = '<tool_call>{"name":"Bash","arguments":{"command":"ls"}}</tool_call>\n\n</result_removed>'
   const { text, calls } = extractTextBridgeCalls(src)
