@@ -14,6 +14,24 @@ import {
 } from "../src/marvis/text-bridge.mjs"
 
 const MODEL = "main-auto"
+const TOOL_POWERSHELL = {
+  type: "function",
+  function: {
+    name: "PowerShell",
+    description: "执行 PowerShell 命令",
+    parameters: {
+      type: "object",
+      properties: {
+        command: { type: "string" },
+        description: { type: "string" },
+        timeout: { type: "integer" },
+      },
+      required: ["command"],
+    },
+  },
+}
+const POWERSHELL_COMMAND = String.raw`$env:HTTPS_PROXY=""; $env:HTTP_PROXY=""; gcloud compute instances describe demo-instance --zone=us-central1-a --project=demo-project-id --format="yaml(metadata,status,networkInterfaces[0].accessConfigs[0].natIP,tags)" 2>&1 | Out-String; "=== PROJECT METADATA ==="; gcloud compute project-info describe --project=demo-project-id --format="yaml(commonInstanceMetadata)" 2>&1 | Out-String`
+const POWERSHELL_SAMPLE = String.raw`<toolcall>{"name":"PowerShell","arguments":{"command":"${POWERSHELL_COMMAND}","description":"检查实例与项目元数据（OS Login / ssh keys）","timeout":120000}}</toolcall>`
 const TOOL_READ = {
   type: "function",
   function: {
@@ -88,6 +106,7 @@ test("prepareTextBridgeRequest：tools 折成协议文本进前置 user，tools 
   assert.equal(out.messages[1].role, "user")
   assert.match(out.messages[1].content, /## Tools \(text bridge\)/)
   assert.match(out.messages[1].content, /- read/)
+  assert.match(out.messages[1].content, /escape every literal double quote/)
   assert.match(out.messages[1].content, /parameters: /)
   assert.equal(out.messages[2].content, "读文件")
   assert.equal(out.tools, undefined)
@@ -1453,6 +1472,127 @@ test("restoreTextBridgeResponse：流式 SSE 里未闭合 <tool_call> 块也能�
   assert.equal(content, "")
 })
 
+test("extractTextBridgeCalls：<toolcall> 变体与 PowerShell 裸双引号脱敏样本可还原", () => {
+  const incomplete = '<toolcall>{"command":"echo demo"'
+  const inferred = extractTextBridgeCalls(incomplete, [TOOL_POWERSHELL, TOOL_READ])
+  assert.deepEqual(inferred.calls, [{ name: "PowerShell", arguments: { command: "echo demo" } }])
+  const fenced = "```xml\n" + POWERSHELL_SAMPLE + "\n```"
+  assert.deepEqual(extractTextBridgeCalls(fenced, [TOOL_POWERSHELL]), { text: fenced, calls: [] })
+  const chinese = "“" + POWERSHELL_SAMPLE + "”"
+  assert.deepEqual(extractTextBridgeCalls(chinese, [TOOL_POWERSHELL]), { text: chinese, calls: [] })
+  const quoted = "'" + POWERSHELL_SAMPLE + "'"
+  assert.deepEqual(extractTextBridgeCalls(quoted, [TOOL_POWERSHELL]), { text: quoted, calls: [] })
+  const { text, calls } = extractTextBridgeCalls(POWERSHELL_SAMPLE, [TOOL_POWERSHELL])
+  assert.equal(text, "")
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].name, "PowerShell")
+  assert.deepEqual(calls[0].arguments, {
+    command: POWERSHELL_COMMAND,
+    description: "检查实例与项目元数据（OS Login / ssh keys）",
+    timeout: 120000,
+  })
+
+  const completion = restoreTextBridgeCompletion({
+    choices: [{
+      index: 0,
+      finish_reason: "stop",
+      message: { role: "assistant", content: POWERSHELL_SAMPLE },
+    }],
+  }, [TOOL_POWERSHELL])
+  assert.equal(completion.choices[0].finish_reason, "tool_calls")
+  assert.equal(completion.choices[0].message.content, null)
+  const toolCall = completion.choices[0].message.tool_calls[0]
+  assert.equal(toolCall.function.name, "PowerShell")
+  assert.deepEqual(JSON.parse(toolCall.function.arguments).command, POWERSHELL_COMMAND)
+})
+
+test("extractTextBridgeCalls：schema 外键、重复键与伪装键一律拒绝猜测", () => {
+  const cases = [
+    '<toolcall>{"name":"PowerShell","arguments":{"description":"echo "a""}}</toolcall>',
+    '<toolcall>{"name":"PowerShell","arguments":{"command":"echo "a", "description": "y" end"}}</toolcall>',
+    String.raw`<toolcall>{"name":"PowerShell","arguments":{"command":"echo "a"","extr\u0061":"two"}}</toolcall>`,
+    '<toolcall>{"name":"PowerShell","arguments":{"command":"echo "a"","timeout":true}}</toolcall>',
+    '<toolcall>{"name":"PowerShell","arguments":{"command":"echo "a" b","path":"p"}}</toolcall>',
+    '<toolcall>{"name":"PowerShell","arguments":{"command":"echo "a" b","extra":"q","description":"d"}}</toolcall>',
+    '<toolcall>{"name":"PowerShell","arguments":{"command":"echo "a"","description":"d","extra":"q"}}</toolcall>',
+    '<toolcall>{"name":"PowerShell","arguments":{"command":"echo "x", "description": "y" end","description":"d"}}</toolcall>',
+    String.raw`<toolcall>{"name":"PowerShell","arguments":{"command":"curl -d '{"a":"b"}' https://example.test","description":"d"}}</toolcall>`,
+  ]
+  for (const raw of cases) {
+    const result = extractTextBridgeCalls(raw, [TOOL_POWERSHELL, TOOL_READ])
+    assert.equal(result.calls.length, 0)
+    assert.equal(result.text, raw)
+  }
+})
+
+test("extractTextBridgeCalls：值内 PowerShell 括号与数组索引不截断", () => {
+  const cases = [
+    'if ($x) { Write-Output "done" }',
+    '$a["k"] = 1; $h["key"].Value',
+    String.raw`$h = @{Name="x"; Value=1}`,
+  ]
+  for (const command of cases) {
+    const raw = `<toolcall>{"name":"PowerShell","arguments":{"command":"${command}","description":"d"}}</toolcall>`
+    const { text, calls } = extractTextBridgeCalls(raw, [TOOL_POWERSHELL])
+    assert.deepEqual(extractTextBridgeCalls(raw.replaceAll("toolcall", "tool_call"), [TOOL_POWERSHELL]), { text, calls })
+    assert.equal(text, "")
+    assert.equal(calls.length, 1)
+    assert.deepEqual(calls[0].arguments, { command, description: "d" })
+  }
+})
+
+test("extractTextBridgeCalls：已有转义与裸双引号混合时只修裸引号", () => {
+  const trailing = '<tool_call>{"name":"PowerShell","arguments":{"command":"echo "a" b",}}</tool_call>'
+  assert.equal(extractTextBridgeCalls(trailing, [TOOL_POWERSHELL]).calls[0].arguments.command, 'echo "a" b')
+  const raw = String.raw`<toolcall>{"name":"PowerShell","arguments":{"command":"Write-Output "bare"; $x=\"escaped\"","description":"d"}}</toolcall>`
+  const { text, calls } = extractTextBridgeCalls(raw, [TOOL_POWERSHELL])
+  assert.equal(text, "")
+  assert.equal(calls.length, 1)
+  assert.deepEqual(calls[0].arguments, {
+    command: 'Write-Output "bare"; $x="escaped"',
+    description: "d",
+  })
+})
+
+test("extractTextBridgeCalls：无 schema 时容错不启用，原样保留", () => {
+  for (const tools of [null, [], [{ type: "function", function: { name: "fetch" } }]]) {
+    const result = extractTextBridgeCalls(POWERSHELL_SAMPLE, tools)
+    assert.equal(result.calls.length, 0)
+    assert.equal(result.text, POWERSHELL_SAMPLE)
+  }
+})
+
+test("restoreTextBridgeResponse：脱敏样本跨 chunk 切开标签与参数仍还原", async () => {
+  const stream = async (input) => {
+    let src = ""
+    for (let i = 0; i < input.length; i += 5) {
+      src += "data: " + sseChunk({ content: input.slice(i, i + 5) }) + "\n\n"
+    }
+    src += "data: " + sseChunk({}, "stop") + "\n\ndata: [DONE]\n\n"
+    return collectSseFrames(src, { tools: [TOOL_POWERSHELL] })
+  }
+  const quoted = "示例：'" + POWERSHELL_SAMPLE + "'"
+  const fenced = "示例：\n```xml\n" + POWERSHELL_SAMPLE + "\n```"
+  const literal = await stream(fenced)
+  assert.equal(literal.map((frame) => frame.delta?.content).join(""), fenced)
+  assert.ok(!literal.some((frame) => frame.delta?.tool_calls))
+  const example = await stream(quoted)
+  assert.equal(example.map((frame) => frame.delta?.content).join(""), quoted)
+  assert.ok(!example.some((frame) => frame.delta?.tool_calls))
+  const frames = await stream("检查一下。\n" + POWERSHELL_SAMPLE)
+  const callsFound = frames.flatMap((frame) => frame.delta?.tool_calls ?? [])
+  const content = frames.map((frame) => frame.delta?.content).join("")
+  assert.equal(frames.at(-1).finish_reason, "tool_calls")
+  assert.equal(callsFound.length, 1)
+  assert.equal(callsFound[0].function.name, "PowerShell")
+  assert.deepEqual(JSON.parse(callsFound[0].function.arguments), {
+    command: POWERSHELL_COMMAND,
+    description: "检查实例与项目元数据（OS Login / ssh keys）",
+    timeout: 120000,
+  })
+  assert.ok(!content.includes("<tool"))
+})
+
 test("extractTextBridgeCalls：DSML invoke 块还原成 calls", () => {
   const src =
     '<|DSML| invoke name="read">\n<|DSML| parameter name="path" string="true">/tmp/a.txt</|DSML| parameter>\n</|DSML| invoke>'
@@ -1681,6 +1821,145 @@ const collectSseFrames = async (src, options = {}) => {
   }
   return frames
 }
+
+const xmlTool = {
+  name: "PowerShell",
+  input_schema: {
+    properties: {
+      command: { type: "string" }, timeout: { type: "integer" },
+      ratio: { type: "number" }, quiet: { type: "boolean" },
+    },
+    required: ["command"],
+  },
+}
+const xmlParams = '<parameter name="command">echo "demo" < a > b</parameter>\n' +
+  '<parameter name="timeout">42</parameter><parameter name="ratio">0.25</parameter>' +
+  '<parameter name="quiet">false</parameter>'
+const xmlCall = { name: "PowerShell", arguments: { command: 'echo "demo" < a > b', timeout: 42, ratio: 0.25, quiet: false } }
+const invoke = (body) => '<invoke name="PowerShell">' + body + "</invoke>"
+
+async function assertBridgePaths(input, tools, calls) {
+  assert.deepEqual(extractTextBridgeCalls(input, tools), { text: "", calls })
+  for (const prefix of ["", "正文"]) {
+    const src = [...(prefix + input)].map((content) => "data: " + sseChunk({ content }) + "\n\n").join("")
+    const frames = await collectSseFrames(src + "data: " + sseChunk({}, "stop") + "\n\ndata: [DONE]\n\n", { tools })
+    const streamed = frames.flatMap((frame) => frame.delta?.tool_calls ?? [])
+    assert.deepEqual(streamed.map((call) => ({
+      name: call.function.name,
+      arguments: JSON.parse(call.function.arguments),
+    })), calls)
+    assert.equal(frames.map((frame) => frame.delta?.content).join(""), prefix)
+  }
+}
+
+const todoBlock = '<tool_call>{"name":"TodoWrite","arguments":{"todos":[{"content":"say "hi" now","status":"pending"}]}}</tool_call>'
+const todoTool = {
+  type: "function",
+  function: { name: "TodoWrite", parameters: { type: "object", properties: { todos: { type: "array", items: { type: "object" } } } } },
+}
+const todoCall = { name: "TodoWrite", arguments: { todos: [{ content: 'say "hi" now', status: "pending" }] } }
+
+test("标准标签保留嵌套参数和缺少 properties 时的裸引号容错", async () => {
+  await assertBridgePaths(todoBlock, [todoTool], [todoCall])
+  await assertBridgePaths(todoBlock, [{ name: "TodoWrite" }], [todoCall])
+  const compact = todoBlock.replaceAll("tool_call", "toolcall")
+  assert.deepEqual(extractTextBridgeCalls(compact, [todoTool]), { text: compact, calls: [] })
+})
+
+test("标准标签修复裸引号后过滤未知工具，不把原文回吐到正文", async () => {
+  await assertBridgePaths(todoBlock.replace("TodoWrite", "Unknown"), [todoTool], [])
+})
+
+test("混合 XML 和 JSON 调用按出现顺序还原，重复调用不丢失", async () => {
+  const xml = invoke(xmlParams)
+  const json = '<tool_call>{"name":"TodoWrite","arguments":{"todos":[]}}</tool_call>'
+  const empty = { name: "TodoWrite", arguments: { todos: [] } }
+  const tools = [todoTool, xmlTool]
+  await assertBridgePaths(xml + json, tools, [xmlCall, empty])
+  await assertBridgePaths(json + xml + json + xml, tools, [empty, xmlCall, empty, xmlCall])
+})
+
+test("JSON 参数里的单引号 XML 示例不拆成调用，后续真实 XML 仍可还原", async () => {
+  const command = "<invoke name='PowerShell'><parameter name='command'>demo</parameter></invoke>"
+  const call = { name: "PowerShell", arguments: { command } }
+  const json = "<tool_call>" + JSON.stringify(call) + "</tool_call>"
+  await assertBridgePaths(json + invoke(xmlParams), [xmlTool], [call, xmlCall])
+})
+
+test("同一行内代码里的 XML 和 JSON 示例都不生成调用", async () => {
+  for (const tag of ["tool_call", "toolcall"]) {
+    const json = "<" + tag + ">" + JSON.stringify(xmlCall) + "</" + tag + ">"
+    const input = "示例：`" + invoke(xmlParams) + json + "`"
+    assert.deepEqual(extractTextBridgeCalls(input, [xmlTool]), { text: input, calls: [] })
+    const src = [...input].map((content) => "data: " + sseChunk({ content }) + "\n\n").join("")
+    const frames = await collectSseFrames(src + "data: [DONE]\n\n", { tools: [xmlTool] })
+    assert.equal(frames.map((frame) => frame.delta?.content).join(""), input)
+    assert.ok(!frames.some((frame) => frame.delta?.tool_calls))
+  }
+})
+
+test("未闭合 invoke 后的独立标准调用仍可还原", () => {
+  const prefix = '<invoke name="PowerShell">'
+  const json = "<tool_call>" + JSON.stringify(xmlCall) + "</tool_call>"
+  assert.deepEqual(extractTextBridgeCalls(prefix + json, [xmlTool]), { text: prefix, calls: [xmlCall] })
+})
+
+test("两种标签在行内代码、嵌套围栏和中文引用中均保留原文", async () => {
+  for (const block of [invoke(xmlParams), POWERSHELL_SAMPLE]) {
+    const tools = [block === POWERSHELL_SAMPLE ? TOOL_POWERSHELL : xmlTool]
+    for (const input of ["`example: " + block + "`", "````md\n```xml\n" + block + "\n```\n````", "“  " + block + "”"]) {
+      assert.deepEqual(extractTextBridgeCalls(input, tools), { text: input, calls: [] })
+      const src = [...input].map((content) => "data: " + sseChunk({ content }) + "\n\n").join("")
+      const frames = await collectSseFrames(src + "data: [DONE]\n\n", { tools })
+      assert.equal(frames.map((frame) => frame.delta?.content).join(""), input)
+      assert.ok(!frames.some((frame) => frame.delta?.tool_calls))
+    }
+  }
+})
+
+test("裸 invoke 支持 arguments 包装与直接参数，保留字符串并转换标量", () => {
+  for (const body of [xmlParams, "<arguments>" + xmlParams + "</arguments>"]) {
+    assert.deepEqual(extractTextBridgeCalls(invoke(body), [xmlTool]), { text: "", calls: [xmlCall] })
+  }
+})
+
+test("裸 invoke 不执行引用、截断、未知工具、残缺参数和重复键", () => {
+  assert.deepEqual(extractTextBridgeCalls(invoke(xmlParams)), { text: invoke(xmlParams), calls: [] })
+  for (const text of [
+    "'" + invoke(xmlParams) + "'", invoke(xmlParams).slice(0, -9), xmlParams + "</arguments></invoke>",
+    "“" + invoke(xmlParams) + "”", "```xml\n" + invoke(xmlParams) + "\n```",
+    invoke(xmlParams.replace("parameter name", "parameter data-name")),
+    invoke(xmlParams.replace("parameter name", "parameter name='wrong' name")),
+    invoke(xmlParams).replace('PowerShell"', "PowerShell'"),
+    invoke(xmlParams).replace("PowerShell", "Other"), invoke(xmlParams + xmlParams),
+    invoke(xmlParams.replace("42", "1.2")), invoke(xmlParams.replace("false", "no")),
+    invoke(xmlParams.replace("timeout", "other")), invoke("<arguments>" + xmlParams),
+    invoke('<parameter name="quiet">true</parameter>'),
+  ]) {
+    assert.deepEqual(extractTextBridgeCalls(text, [xmlTool]), { text, calls: [] })
+  }
+})
+
+test("裸 invoke 的流式正文逐字符分片不漏标签，引用原样保留", async () => {
+  for (const body of [xmlParams, "<arguments>" + xmlParams + "</arguments>"]) {
+    for (const prefix of ["", "正文", "示例：'", "“", "```xml\n", "~~~xml\n"]) {
+      const quoted = prefix !== "" && prefix !== "正文"
+      const input = prefix + invoke(body) + (quoted ? "'" : "") + "结束"
+      for (const step of [1, 3, 11, input.length]) {
+        let src = ""
+        for (let i = 0; i < input.length; i += step) {
+          src += "data: " + sseChunk({ content: input.slice(i, i + step) }) + "\n\n"
+        }
+        src += "data: " + sseChunk({}, "stop") + "\n\ndata: [DONE]\n\n"
+        const frames = await collectSseFrames(src, { tools: [xmlTool] })
+        const calls = frames.flatMap((frame) => frame.delta?.tool_calls ?? [])
+        assert.equal(frames.map((frame) => frame.delta?.content).join(""), quoted ? input : prefix + "结束")
+        assert.equal(calls.length, quoted ? 0 : 1)
+        if (!quoted) assert.deepEqual(JSON.parse(calls[0].function.arguments), xmlCall.arguments)
+      }
+    }
+  }
+})
 
 test("restoreTextBridgeResponse：流式 SSE 普通文本边到边发，不再攒到 finish", async () => {
   let src = ""

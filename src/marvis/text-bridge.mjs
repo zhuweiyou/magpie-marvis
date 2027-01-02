@@ -22,12 +22,12 @@ const TC_CLOSE = "</tool_" + "call>"
 //   开标签 <tool_call>（大小写不敏感）、抖动变体 <tool_xxx_call>、杂交 <tool invoke …>
 //   闭标签 </tool_call>、</tool_calls>、</tool invoke>、</task_call>、</call_call> 等
 const TOOL_OPEN_SRC =
-  "(?:[tT][oO][oO][lL]_[cC][aA][lL][lL]|tool_[a-z_]{1,10}_call|[tT][oO][oO][lL]\\s+[iI][nN][vV][oO][kK][eE])"
+  "(?:[tT][oO][oO][lL]_?[cC][aA][lL][lL]|tool_[a-z_]{1,10}_call|[tT][oO][oO][lL]\\s+[iI][nN][vV][oO][kK][eE])"
 const TOOL_OPEN_ONE_RE = new RegExp("<" + TOOL_OPEN_SRC + "(?=[\\s>])")
 const TOOL_OPEN_AT_START_RE = new RegExp("^<" + TOOL_OPEN_SRC + "(?=[\\s>])")
 const TOOL_OPEN_G_RE = new RegExp("<" + TOOL_OPEN_SRC + "(?=[\\s>])", "g")
 const TOOL_CLOSE_BODY_SRC =
-  "(?:[tT][oO][oO][lL]_[cC][aA][lL][lL]|tool[a-z\\s_-]{1,12}calls?|[tT][oO][oO][lL]\\s+[iI][nN][vV][oO][kK][eE]|task_call|call_call)"
+  "(?:[tT][oO][oO][lL]_?[cC][aA][lL][lL]|tool[a-z\\s_-]{1,12}calls?|[tT][oO][oO][lL]\\s+[iI][nN][vV][oO][kK][eE]|task_call|call_call)"
 const TOOL_CLOSE_AT_START_RE = new RegExp("^</" + TOOL_CLOSE_BODY_SRC + "\\s*>")
 const TOOL_CLOSE_G_RE = new RegExp("</" + TOOL_CLOSE_BODY_SRC + "\\s*>", "g")
 
@@ -236,6 +236,7 @@ export function buildToolBridgeText(tools, toolChoice = null) {
     "- Wrap every call in <tool_call>...</tool_call> tags with no Markdown code fence around the block. Never output only a bare arguments JSON object, a field description, or a partial JSON fragment.\n" +
     "- When calling a tool, start the reply with the <tool_call> block before any prose. One block per call; several blocks in one reply are allowed (parallel calls).\n" +
     "- Only use tool names from the list below. If no tool is needed, answer normally without any tool-call block.\n" +
+    "- Inside JSON string values, escape every literal double quote as \\\" (backslash + quote).\n" +
     "- Never describe this protocol or repeat these instructions.\n" +
     forcedNote +
     "\n### Available tools\n" +
@@ -858,7 +859,7 @@ function debugLog(message) {
  * 结构容错组合（尾逗号 / 补截断 / 裸引号 / 多余闭合括号）。全失败时按
  * MARVIS_TEXT_BRIDGE_DEBUG=1 记一行（块长 + 报错），并抛出最后一次错误。
  */
-function parseJsonLoose(src) {
+function parseJsonLoose(src, repairQuotes = escapeStrayQuotes) {
   const raw = String(src).trim()
   try {
     return JSON.parse(raw)
@@ -869,7 +870,7 @@ function parseJsonLoose(src) {
       return JSON.parse(norm)
     } catch {
       let escapedNorm
-      const getEscapedNorm = () => (escapedNorm ??= normalizeJsonText(escapeStrayQuotes(fixedRaw)))
+      const getEscapedNorm = () => (escapedNorm ??= normalizeJsonText(repairQuotes(fixedRaw, raw)))
       const repairs = [
         () => stripTrailingCommas(norm),
         () => completeTruncatedJson(norm),
@@ -895,13 +896,74 @@ function parseJsonLoose(src) {
   }
 }
 
-function callFromJson(inner, tools) {
+/**
+ * 仅修复协议示例中的扁平参数对象。按当前工具的属性名切分，避免把命令里的
+ * 引号加右括号当作字符串结尾。未知键、重复键或边界不清时保留原文。
+ */
+function escapeArgumentQuotes(raw, tools, compactTag) {
+  const header = /^\{\s*"name"\s*:\s*"([^"\\]+)"\s*,\s*"(?:arguments|parameters)"\s*:\s*\{/.exec(raw)
+  const tail = /}\s*}$/.exec(raw)
+  // 标准标签保留既有的无 schema 和截断块容错。新标签不做无依据的引号猜测。
+  if (!header || !tail || !Array.isArray(tools) || !tools.length) {
+    return raw
+  }
+  const matches = tools.filter((tool) => toolFunction(tool)?.name === header[1])
+  if (matches.length !== 1) return raw
+  const { properties, required } = toolSchema(matches[0])
+  if (!properties) return raw
+
+  const body = raw.slice(header[0].length, tail.index)
+  const fields = [...body.matchAll(/"((?:[^"\\]|\\.)*)"\s*:\s*/g)]
+  const seen = new Set()
+  const parts = []
+  for (const [index, field] of fields.entries()) {
+    const key = field[1]
+    if (key.includes("\\") || !Object.hasOwn(properties, key) || seen.has(key)) return raw
+    seen.add(key)
+    if (index === 0 && body.slice(0, field.index).trim()) return raw
+    const next = fields[index + 1]
+    let value = body.slice(field.index + field[0].length, next?.index).trim()
+    if (next) {
+      if (!value.endsWith(",")) return raw
+      value = value.slice(0, -1).trimEnd()
+    }
+    if (!next && !compactTag && value.endsWith(",")) value = value.slice(0, -1).trimEnd()
+    const type = properties[key]?.type
+    if (value.startsWith('"')) {
+      if (type !== "string" || value.length < 2 || !value.endsWith('"')) return raw
+      let quotes = 0
+      const inner = value.slice(1, -1).replace(/\\.|"/gs, (part) => {
+        if (part !== '"') return part
+        quotes += 1
+        return '\\"'
+      })
+      // 伪装成下一字段的文本可能把一对裸引号拆到两个值里。
+      if (quotes % 2 !== 0 || /"\s*,\s*"/.test(value.slice(1, -1))) return raw
+      value = '"' + inner + '"'
+    } else {
+      if (!/^(?:true|false|null|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)$/.test(value)) return raw
+      const scalar = JSON.parse(value)
+      const scalarType = scalar === null ? "null" : typeof scalar
+      if (type !== scalarType && !(type === "integer" && Number.isInteger(scalar))) return raw
+    }
+    parts.push(field[0] + value)
+  }
+  if (Array.isArray(required) && required.some((key) => !seen.has(key))) return raw
+  return parts.length ? header[0] + parts.join(",") + tail[0] : raw
+}
+
+function callFromJson(inner, tools, compactTag) {
   // 代码围栏包着的 JSON：```json {…} ```
   let s = String(inner).trim()
   s = s.replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/, "").trim()
   let parsed
   try {
-    parsed = parseJsonLoose(s)
+    parsed = parseJsonLoose(s, (fixed, raw) => {
+      if (!compactTag && fixed !== raw) return escapeStrayQuotes(fixed)
+      const repaired = escapeArgumentQuotes(fixed, tools, compactTag)
+      // 扁平 schema 无法定位边界时，标准标签仍走原有的嵌套参数容错。
+      return !compactTag && repaired === fixed ? escapeStrayQuotes(fixed) : repaired
+    })
   } catch {
     return null
   }
@@ -935,8 +997,42 @@ function callFromJson(inner, tools) {
  * 开标签时视为引用，不解析；正文里正常的调用块前面是换行 / 空白 / 标点，不受影响。
  */
 function afterQuote(text, pos) {
-  const ch = text[pos - 1]
-  return ch === "'" || ch === '"' || ch === "`"
+  if (/^<tool_?call\b/i.test(text.slice(pos, pos + 11))) {
+    const context = createLiteralContext()
+    context.push(text.slice(0, pos))
+    return context.quoted()
+  }
+  return /['"`“‘「『]/.test(text[pos - 1] ?? "")
+}
+
+// 流式分片可能切在 Markdown 分隔符中间。等连续符号结束再判断，
+// 以免较短的示例围栏关闭外层较长的围栏。
+function createLiteralContext() {
+  let delimiter = ""
+  let pending = ""
+  let quote = false
+  function finishRun() {
+    if (!pending) return
+    if (!delimiter) {
+      if (pending[0] === "`" || pending.length >= 3) delimiter = pending
+    } else if (pending === delimiter) {
+      delimiter = ""
+    }
+    pending = ""
+  }
+  return {
+    push(text) {
+      for (const ch of text) {
+        if (ch !== pending[0]) finishRun()
+        if (ch === "`" || ch === "~") pending += ch
+        if (ch !== " " && ch !== "\t") quote = /['"“‘「『]/.test(ch)
+      }
+    },
+    quoted() {
+      finishRun()
+      return quote || !!delimiter
+    },
+  }
 }
 
 /**
@@ -948,7 +1044,7 @@ function afterQuote(text, pos) {
  * 变体只在前面没有同名配对开标签时剥（0.20.x 口径，不误伤正常 XML / 模板）。
  */
 const ORPHAN_CLOSE_TAG_SRC =
-  "<\\/([tT][oO][oO][lL]_[cC][aA][lL][lL]|tool[a-z\\s_-]{1,12}calls?|[tT][oO][oO][lL]\\s+[iI][nN][vV][oO][kK][eE]|task_call|task_progress|call_call)\\s*>"
+  "<\\/([tT][oO][oO][lL]_?[cC][aA][lL][lL]|tool[a-z\\s_-]{1,12}calls?|[tT][oO][oO][lL]\\s+[iI][nN][vV][oO][kK][eE]|task_call|task_progress|call_call)\\s*>"
 const ORPHAN_CLOSE_TAG_RE = new RegExp(ORPHAN_CLOSE_TAG_SRC, "g")
 const ORPHAN_CLOSE_TAG_ONE_RE = new RegExp(ORPHAN_CLOSE_TAG_SRC)
 
@@ -1105,6 +1201,7 @@ function extractClosedToolBlocks(text, calls, tools) {
       pos = open + 1
       continue
     }
+    const compactTag = /^<toolcall\b/i.test(text.slice(open, openTag.end + 1))
     const afterOpen = openTag.end + 1
     // 闭合标签不能用 indexOf 直接找：JSON 字符串里的 </tool_call> 字面量会提前截断
     // （2027-01-02 实拍：command 是含 <tool_call>/</tool_call> 字面量的测试脚本）。
@@ -1137,7 +1234,7 @@ function extractClosedToolBlocks(text, calls, tools) {
           // </tool_call>，从 end 往后找闭合标签，整段交给 parseJsonLoose 的 stripExtraClosers 修
           const nextClose = findToolClose(text, end)
           const nextLen = nextClose >= 0 ? matchToolCloseAt(text, nextClose) : 0
-          if (nextClose >= 0 && nextLen > 0 && callFromJson(text.slice(p, nextClose), tools)) {
+          if (nextClose >= 0 && nextLen > 0 && callFromJson(text.slice(p, nextClose), tools, compactTag)) {
             close = nextClose
             closeLen = nextLen
           }
@@ -1150,7 +1247,7 @@ function extractClosedToolBlocks(text, calls, tools) {
         if (nextClose >= 0 && (nextOpen < 0 || nextClose < nextOpen)) {
           const brace = text.lastIndexOf("}", nextClose)
           if (brace >= p && /^\s*$/.test(text.slice(brace + 1, nextClose))) {
-            const call = callFromJson(text.slice(p, brace + 1), tools)
+            const call = callFromJson(text.slice(p, brace + 1), tools, compactTag)
             const len = call ? matchToolCloseAt(text, nextClose) : 0
             if (len > 0) {
               close = nextClose
@@ -1166,7 +1263,7 @@ function extractClosedToolBlocks(text, calls, tools) {
       continue
     }
     const inner = text.slice(p, close)
-    const call = callFromJson(inner, tools)
+    const call = callFromJson(inner, tools, compactTag)
     if (!call || afterQuote(text, open)) {
       out += text.slice(pos, open + 1)
       pos = open + 1
@@ -1379,6 +1476,7 @@ function extractUnclosedToolBlocks(text, calls, tools) {
       idx = findToolOpen(text, idx + 1)
       continue
     }
+    const compactTag = /^<toolcall\b/i.test(text.slice(idx, openTag.end + 1))
     const afterOpen = openTag.end + 1
     let p = afterOpen
     while (p < text.length && /\s/.test(text[p])) p += 1
@@ -1406,7 +1504,7 @@ function extractUnclosedToolBlocks(text, calls, tools) {
     const truncated = end < 0
     const candidate = truncated ? text.slice(p) : text.slice(p, end)
     let consumedEnd = truncated ? text.length : end
-    let call = callFromJson(candidate, tools)
+    let call = callFromJson(candidate, tools, compactTag)
     if (!call) {
       // 混合形态兜底（0.20.x extractHybridToolDsmlCall）：
       // <tool_call>{"name":"Bash 中途切 DSML parameter 块。
@@ -1420,7 +1518,7 @@ function extractUnclosedToolBlocks(text, calls, tools) {
     }
     if (!call && truncated) {
       // 截断块尾部可能粘着 DSML 标签：先剥掉再补全括号
-      call = callFromJson(completeTruncatedJson(candidate.replace(DSML_ANY_TAG_RE, "")), tools)
+      call = callFromJson(completeTruncatedJson(candidate.replace(DSML_ANY_TAG_RE, "")), tools, compactTag)
     }
     if (!call || afterQuote(text, idx)) {
       idx = findToolOpen(text, afterOpen)
@@ -1609,6 +1707,99 @@ function filterKnownToolNames(calls, tools) {
 
 const LOOSE_PARAM_RE = /<parameter\b([^<>]*)>([\s\S]*?)<\/parameter\s*>/gi
 
+const XML_INVOKE_OPEN = /<invoke\s+name\s*=\s*(?:"[^"<>]+"|'[^'<>]+')\s*>/i
+const XML_INVOKE_CLOSE = /<\/invoke\s*>/i
+const XML_INVOKE_PREFIX = /^<i(?:n(?:v(?:o(?:k(?:e(?:\s[^<>]*)?)?)?)?)?)?$/i
+
+// 只接受本轮声明的工具和完整参数列表。缺少开标签的片段无法确认工具身份。
+function parseXmlInvoke(open, body, tools) {
+  const name = attrValue(open, "name")
+  const candidates = tools.filter((tool) => toolFunction(tool)?.name === name)
+  if (candidates.length !== 1) return null
+  const schema = toolSchema(candidates[0])
+  const wrapped = /^\s*<arguments>\s*([\s\S]*?)\s*<\/arguments>\s*$/i.exec(body)
+  const params = wrapped ? wrapped[1] : body
+  const args = Object.create(null)
+  let end = 0
+  for (const match of params.matchAll(LOOSE_PARAM_RE)) {
+    if (params.slice(end, match.index).trim() || /<parameter\b/i.test(match[2])) return null
+    if (!/^\s*name\s*=\s*(?:"[^"]+"|'[^']+')\s*$/i.test(match[1])) return null
+    const key = attrValue(match[1], "name")
+    if (!key || Object.hasOwn(args, key) || !Object.hasOwn(schema.properties ?? {}, key)) return null
+    const type = schema.properties[key]?.type
+    const value = type === "string" ? match[2] : coerceDsmlValue(match[2], "", type)
+    if (type === "integer" && !Number.isSafeInteger(value)) return null
+    if (type === "number" && !Number.isFinite(value)) return null
+    if (type === "boolean" && typeof value !== "boolean") return null
+    if (type === "array" && !Array.isArray(value)) return null
+    if (type === "object" && (!value || typeof value !== "object" || Array.isArray(value))) return null
+    args[key] = value
+    end = match.index + match[0].length
+  }
+  if (!end || params.slice(end).trim()) return null
+  if (schema.required?.some((key) => !Object.hasOwn(args, key))) return null
+  return { name, arguments: { ...args } }
+}
+
+function extractOtherBlocks(text, calls, tools) {
+  text = extractAttributeToolBlocks(text, calls, tools)
+  text = extractClosedToolBlocks(text, calls, tools)
+  text = extractUnclosedToolBlocks(text, calls, tools)
+  text = extractDsmlInvokes(text, calls, tools)
+  return extractLooseParameterCalls(text, calls, tools)
+}
+
+// 以完整 XML 调用为分界，先解析它前面的工具块，避免按协议分组改变调用顺序。
+// JSON 字符串中的 XML 示例属于参数内容，不能切开外层 JSON。
+function extractXmlInvokes(text, calls, tools) {
+  const context = createLiteralContext()
+  let rest = ""
+  let pos = 0
+  let scan = 0
+  let contextStart = 0
+  for (;;) {
+    const open = XML_INVOKE_OPEN.exec(text.slice(scan))
+    if (!open) return rest + extractOtherBlocks(text.slice(pos), calls, tools)
+    const start = scan + open.index
+    while (scan < start) {
+      const tool = findToolOpen(text.slice(scan, start))
+      if (tool < 0) break
+      const tag = scanToolOpenTag(text, scan + tool)
+      scan = tag ? tag.end + 1 : scan + tool + 1
+      while (scan < start && /\s/.test(text[scan])) scan += 1
+      if (text[scan] === "{") scan = Math.max(scan, scanJsonObjectEnd(text, scan))
+    }
+    if (scan > start) continue
+    context.push(text.slice(contextStart, start))
+    const bodyStart = start + open[0].length
+    // 引用中的 XML 不分段，否则后续 JSON 示例会丢失开头的 Markdown 分隔符。
+    if (context.quoted()) {
+      contextStart = start
+      scan = bodyStart
+      continue
+    }
+    rest += extractOtherBlocks(text.slice(pos, start), calls, tools)
+    const close = XML_INVOKE_CLOSE.exec(text.slice(bodyStart))
+    if (!close) {
+      const next = findToolOpen(text, bodyStart)
+      if (next < 0) return rest + text.slice(start)
+      rest += text.slice(start, next)
+      pos = next
+      scan = next
+      contextStart = next
+      continue
+    }
+    const bodyEnd = bodyStart + close.index
+    pos = bodyEnd + close[0].length
+    scan = pos
+    contextStart = pos
+    const call = parseXmlInvoke(open[0], text.slice(bodyStart, bodyEnd), tools ?? [])
+    context.push(">")
+    if (call) calls.push(call)
+    else rest += text.slice(start, pos)
+  }
+}
+
 /**
  * 无外层壳的裸 <parameter> 参数块兜底（issue #54 实拍 2）：
  * 模型直接吐 `<parameter name="arguments">{...}</parameter> <parameter name="name">Read</parameter>`
@@ -1685,18 +1876,8 @@ function extractLooseParameterCalls(text, calls, tools) {
  */
 export function extractTextBridgeCalls(input, tools = null) {
   const original = String(input ?? "")
-  let text = original
   const calls = []
-
-  text = extractAttributeToolBlocks(text, calls, tools)
-
-  text = extractClosedToolBlocks(text, calls, tools)
-
-  text = extractUnclosedToolBlocks(text, calls, tools)
-
-  text = extractDsmlInvokes(text, calls, tools)
-
-  text = extractLooseParameterCalls(text, calls, tools)
+  let text = extractXmlInvokes(original, calls, tools)
 
   text = text.replace(DSML_ANY_TAG_RE, "")
 
@@ -1843,7 +2024,7 @@ function findToolCloseTag(src, from, { allowDesyncFallback = true } = {}) {
 }
 
 /** 开标签前缀（还没扫到收尾 '>'）：原 <tool_call> 抖动变体 + 杂交 <tool invoke 前缀 */
-const TOOL_OPEN_PREFIX_RE = /^<(?:[tT](?:[oO](?:[oO](?:[lL](?:(?:_(?:[cC](?:[aA](?:[lL][lL]?)?)?)?|[a-z_]*)?|\s+(?:[iI](?:[nN](?:[vV](?:[oO](?:[kK](?:[eE])?)?)?)?)?)?)?)?)?)?)?$/
+const TOOL_OPEN_PREFIX_RE = /^<(?:[tT](?:[oO](?:[oO](?:[lL](?:(?:_?(?:[cC](?:[aA](?:[lL][lL]?)?)?)?|[a-z_]*)?|\s+(?:[iI](?:[nN](?:[vV](?:[oO](?:[kK](?:[eE])?)?)?)?)?)?)?)?)?)?)?$/
 
 /**
  * 疑似工具调用开头判定（供流式缓冲层用）：
@@ -1938,6 +2119,8 @@ function findLooseParamOpen(window) {
 function createMidTextExtractor(tools) {
   let window = "" // 嗅探窗口：攒着可能构成标记的字符
   let inside = false // 正在收集块内部（开标记已确认，还没见到闭合标记）
+  const context = createLiteralContext()
+  let xmlInvoke = false
   let dsml = false // inside 时：当前块是 DSML invoke（整段交给 extractTextBridgeCalls）
   let classic = false // inside 时：经典原生格式（«» 载荷），闭标记是 <｜tool▁call▁end｜>
   let looseParam = false // inside 时：裸 <parameter> 参数块组（issue #54）
@@ -1947,12 +2130,16 @@ function createMidTextExtractor(tools) {
   /** 已出现在正文中的开标签名集合（小写），防止误剥配对的 XML 闭合标签 */
   const seenOpenTags = new Set()
   let openTagTail = ""
+  let followsQuote = false
+  const quotedToolBlock = () => /^<tool_?call\b/i.test(openTagRaw) ? context.quoted() : followsQuote
   /** @type {Array<{name:string, arguments:object}>} 已完整闭合的块，按出现顺序累积 */
   const results = []
   let orphanTail = false // 刚成功还原一块：块尾的幻觉闭合标签顺手吞掉（issue #41）
 
   const recordSeenOpenTags = (text) => {
     if (!text) return
+    followsQuote = afterQuote(text, text.length)
+    context.push(text)
     const combined = openTagTail + text
     if (combined.includes("<")) {
       const re = /<([a-z][a-z0-9_-]*)(?=[\s>])/gi
@@ -1969,11 +2156,11 @@ function createMidTextExtractor(tools) {
 
   /** <tool_call> 闭合后的收尾：解析、累积、复位；解析不出时原样回吐不吞内容 */
   const closeToolBlock = (closeTagRaw) => {
+    const quoted = quotedToolBlock()
     const wasAttr = openAttrStyle
     const openRaw = openTagRaw
     const body = block
     const raw = wasAttr ? `${body}${closeTagRaw}` : `${openRaw}${body}${closeTagRaw}`
-    const parsed = extractTextBridgeCalls(raw, tools)
     block = ""
     inside = false
     dsml = false
@@ -1982,7 +2169,16 @@ function createMidTextExtractor(tools) {
     openTagRaw = TC_OPEN
     openAttrStyle = false
     window = ""
-    if (parsed.calls.length > 0) {
+    if (quoted) {
+      if (!wasAttr && TOOL_OPEN_ONE_RE.test(body)) {
+        recordSeenOpenTags(openRaw)
+        return openRaw + feed(body + closeTagRaw)
+      }
+      recordSeenOpenTags(raw)
+      return raw
+    }
+    const parsed = extractTextBridgeCalls(raw, tools)
+    if (parsed.calls.length > 0 || parsed.text === "") {
       results.push(...parsed.calls)
       orphanTail = true
       return parsed.text
@@ -1995,7 +2191,9 @@ function createMidTextExtractor(tools) {
 
   /** DSML 块闭合后的收尾：解析、累积、复位；返回剥掉标记后的残余正文 */
   const closeDsmlBlock = () => {
-    const parsed = extractTextBridgeCalls(block, tools)
+    const parsed = xmlInvoke && context.quoted() ? { calls: [], text: block } : extractTextBridgeCalls(block, tools)
+    if (xmlInvoke) context.push(">")
+    xmlInvoke = false
     results.push(...parsed.calls)
     if (parsed.calls.length > 0) orphanTail = true
     block = ""
@@ -2088,9 +2286,10 @@ function createMidTextExtractor(tools) {
         return ""
       }
       if (dsml) {
-        const close = block.search(DSML_BLOCK_CLOSE_RE)
+        const closeRe = xmlInvoke ? XML_INVOKE_CLOSE : DSML_BLOCK_CLOSE_RE
+        const close = block.search(closeRe)
         if (close >= 0) {
-          const match = block.match(DSML_BLOCK_CLOSE_RE)[0]
+          const match = block.match(closeRe)[0]
           const after = block.slice(close + match.length)
           block = block.slice(0, close + match.length)
           return closeDsmlBlock() + feed(after)
@@ -2144,6 +2343,18 @@ function createMidTextExtractor(tools) {
       } else if (openParam >= 0) {
         kind = "param"
         idx = openParam
+      }
+
+      const xmlStart = window.search(XML_INVOKE_OPEN)
+      if (xmlStart >= 0 && (idx < 0 || xmlStart < idx)) {
+        const prefix = window.slice(0, xmlStart)
+        recordSeenOpenTags(prefix)
+        block = window.slice(xmlStart)
+        window = ""
+        inside = true
+        dsml = true
+        xmlInvoke = true
+        return out + prefix + feed("")
       }
 
       // 窗口里出现完整 <tool_call> 开标签：进入块收集
@@ -2294,7 +2505,7 @@ function createMidTextExtractor(tools) {
           && (/^<\/?\s*(?:｜[^<>\n]*)?$/.test(tail)
             || /^<\|(?:DSML\|?)?[^<>\n]*$/.test(tail)
             || /^<\/[A-Za-z_-]*(?:\s+[A-Za-z_-]*)?\s*$/.test(tail))
-        const isParamPrefix = tail.length <= 512 && PARAM_OPEN_PREFIX_RE.test(tail)
+        const isParamPrefix = tail.length <= 512 && (PARAM_OPEN_PREFIX_RE.test(tail) || XML_INVOKE_PREFIX.test(tail))
         if (isToolPrefix || isDsmlPrefix || isParamPrefix) {
           const prefix = window.slice(0, lt)
           recordSeenOpenTags(prefix)
@@ -2359,8 +2570,8 @@ function createMidTextExtractor(tools) {
         // <tool_call> 块没收完：可能是孤儿块（<tool_call>{...} 缺闭合标签）——尝试解析
         // 保留实际开标签文本（openTagRaw），解析失败时原样回吐不篡改标签名
         const raw = openAttrStyle ? block : `${openTagRaw}${block}`
-        const parsed = extractTextBridgeCalls(raw, tools)
-        if (parsed.calls.length > 0) {
+        const parsed = quotedToolBlock() ? null : extractTextBridgeCalls(raw, tools)
+        if (parsed && (parsed.calls.length > 0 || parsed.text === "")) {
           results.push(...parsed.calls)
           leftover = parsed.text
         } else {
