@@ -681,6 +681,66 @@ test("restoreTextBridgeCompletion：变体开标签的块也能还原成 tool_ca
   assert.equal(out.choices[0].message.tool_calls[0].function.name, "Bash")
 })
 
+// ---------------------------------------------------------------------------
+// 属性式开标签（0.20.x scanToolOpenTag / parseAttributeToolCall，v0.21.0 丢失）
+// ---------------------------------------------------------------------------
+
+test("extractTextBridgeCalls：属性直接作参数 <tool_call name=\"Bash\" command=\"ls\">", () => {
+  const { text, calls } = extractTextBridgeCalls('<tool_call name="Bash" command="ls">')
+  assert.equal(calls.length, 1)
+  assert.deepEqual(calls[0], { name: "Bash", arguments: { command: "ls" } })
+  assert.equal(text, "")
+})
+
+test("extractTextBridgeCalls：arguments / parameters 属性展开成参数表（三种引号写法）", () => {
+  const shapes = [
+    String.raw`<tool_call name="Bash" arguments="{\"command\":\"ls\"}">`,
+    '<tool_call name="Bash" arguments="{"command":"ls"}">',
+    '<tool_call name="Bash" arguments={"command":"ls"}>',
+    `<tool_call name="Bash" parameters='{"command":"ls"}'>`,
+  ]
+  for (const src of shapes) {
+    const { text, calls } = extractTextBridgeCalls(src)
+    assert.equal(calls.length, 1, src)
+    assert.deepEqual(calls[0], { name: "Bash", arguments: { command: "ls" } }, src)
+    assert.equal(text, "", src)
+  }
+})
+
+test("extractTextBridgeCalls：属性值里带 > / < 不再被正则截断", () => {
+  for (const cmd of ["echo a > b", "echo a < b"]) {
+    const src = `<tool_call name="Bash" arguments="{"command":"${cmd}"}">`
+    const { text, calls } = extractTextBridgeCalls(src)
+    assert.equal(calls.length, 1, src)
+    assert.deepEqual(calls[0], { name: "Bash", arguments: { command: cmd } }, src)
+    assert.equal(text, "", src)
+  }
+})
+
+test("extractTextBridgeCalls：开标签漏写收尾 > 时仍能还原并吞掉闭合标签", () => {
+  const src = '<tool_call name="Bash" arguments={"command":"ls"}\n</tool_call>'
+  const { text, calls } = extractTextBridgeCalls(src)
+  assert.equal(calls.length, 1)
+  assert.deepEqual(calls[0], { name: "Bash", arguments: { command: "ls" } })
+  assert.equal(text, "")
+})
+
+test("extractTextBridgeCalls：<tool invoke> 属性式路径也能还原", () => {
+  const src = '<tool invoke name="Bash" command="ls"></tool invoke>'
+  const { text, calls } = extractTextBridgeCalls(src)
+  assert.equal(calls.length, 1)
+  assert.deepEqual(calls[0], { name: "Bash", arguments: { command: "ls" } })
+  assert.equal(text, "")
+})
+
+test("extractTextBridgeCalls：属性 + JSON body 合并（body 优先）", () => {
+  const src = '<tool_call name="Bash" description="d">{"command":"ls"}</tool_call>'
+  const { text, calls } = extractTextBridgeCalls(src)
+  assert.equal(calls.length, 1)
+  assert.deepEqual(calls[0], { name: "Bash", arguments: { description: "d", command: "ls" } })
+  assert.equal(text, "")
+})
+
 test("extractTextBridgeCalls：闭合块尾的幻觉闭合标签被吞掉（issue #41）", () => {
   const src = '<tool_call>{"name":"Bash","arguments":{"command":"ls"}}</tool_call>\n\n</result_removed>'
   const { text, calls } = extractTextBridgeCalls(src)

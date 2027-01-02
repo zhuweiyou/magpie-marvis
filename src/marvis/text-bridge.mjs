@@ -50,13 +50,109 @@ function matchToolCloseAt(text, pos) {
   return m ? m[0].length : 0
 }
 
-/** 无属性开标签（<tool_call> / <TOOL_CALL> / <tool invoke> …）的收尾 '>' 之后下标；带属性返回 -1 */
-function plainToolOpenEnd(text, lt) {
-  const head = TOOL_OPEN_AT_START_RE.exec(text.slice(lt, lt + 48))
-  if (!head) return -1
-  let i = lt + head[0].length
-  while (i < text.length && (text[i] === " " || text[i] === "\t")) i += 1
-  return text[i] === ">" ? i + 1 : -1
+/** 属性名命中这些键时，属性值按裸 JSON 处理（模型常把参数 JSON 塞进属性且不转义引号） */
+const ARG_ATTR_KEYS = new Set(["arguments", "args", "input", "parameters"])
+
+/** 反转义属性值（`\"` → `"`）；不是合法转义序列就原样返回 */
+function unescapeAttrValue(raw) {
+  try {
+    return JSON.parse(`"${raw}"`)
+  } catch {
+    return raw
+  }
+}
+
+/** 转义归一后的严格解析（不补全 / 不改结构）：给扫描属性值用 */
+function parseJsonNormalized(text) {
+  try {
+    return JSON.parse(text)
+  } catch {
+    /* 按归一后的再试 */
+  }
+  try {
+    return JSON.parse(normalizeJsonText(String(text)))
+  } catch {
+    return null
+  }
+}
+
+/**
+ * 扫开标签（<tool_call …> / <tool invoke …> 及变体），定位收尾 '>'。
+ * 不能用正则：属性值里带 '>' 或未转义引号（如 arguments="{"command":"a > b"}"）会
+ * 让正则提前截断开标签（0.20.x 实拍，v0.21.0 重写时丢了）。
+ * 逐字符扫、引号感知；arguments 类属性的值以 '{' 开头时用括号配对整段跳过。
+ * @returns {{ end: number, attrs: Array<[string, string]> } | null} end = 收尾 '>' 下标
+ */
+function scanToolOpenTag(src, lt) {
+  const headMatch = TOOL_OPEN_AT_START_RE.exec(src.slice(lt, lt + 48))
+  if (!headMatch) return null
+  const attrs = []
+  let attr = ""
+  let i = lt + headMatch[0].length
+  while (i < src.length) {
+    const ch = src[i]
+    if (ch === ">") return { end: i, attrs }
+    // 开标签漏写收尾 '>'（0.20.x 实拍：arguments="…}"} 后直接换行 </tool_call>）
+    if (ch === "<") return { end: i - 1, attrs }
+    if (ch === "=" || /\s/.test(ch)) {
+      i += 1
+      continue
+    }
+    // 无引号属性值里的裸 JSON：arguments={…}
+    if (ch === "{" && ARG_ATTR_KEYS.has(attr)) {
+      const end = scanJsonObjectEnd(src, i)
+      if (end <= 0) return null
+      attrs.push([attr, src.slice(i, end)])
+      attr = ""
+      i = end
+      continue
+    }
+    if (ch === '"' || ch === "'") {
+      let j = i + 1
+      while (j < src.length) {
+        if (src[j] === "\\") {
+          j += 2
+          continue
+        }
+        if (src[j] === ch) break
+        j += 1
+      }
+      if (j >= src.length) return null
+      const rawQuoted = src.slice(i + 1, j)
+      if (ARG_ATTR_KEYS.has(attr)) {
+        // 形状 A：arguments="{\"command\":\"ls\"}" — 转义过的 JSON 字符串，unescape 后能成对象就用
+        const unescaped = unescapeAttrValue(rawQuoted)
+        const parsedUnescaped = parseJsonNormalized(unescaped)
+        if (parsedUnescaped && typeof parsedUnescaped === "object" && !Array.isArray(parsedUnescaped)) {
+          attrs.push([attr, unescaped])
+          attr = ""
+          i = j + 1
+          continue
+        }
+        // 形状 B：arguments="{"command":"ls"}" — 内层引号没转义，引号扫描被截断，按括号配对整段取
+        if (src[i + 1] === "{") {
+          const end = scanJsonObjectEnd(src, i + 1)
+          if (end > 0) {
+            attrs.push([attr, src.slice(i + 1, end)])
+            attr = ""
+            i = src[end] === ch ? end + 1 : end
+            continue
+          }
+        }
+      }
+      attrs.push([attr, unescapeAttrValue(rawQuoted)])
+      attr = ""
+      i = j + 1
+      continue
+    }
+    if (/[\w.-]/.test(ch)) {
+      attr += ch
+      i += 1
+      continue
+    }
+    i += 1
+  }
+  return null
 }
 
 function escapeRe(s) {
@@ -676,49 +772,91 @@ function skipOrphanCloseTag(text, pos) {
 /**
  * 属性式开标签：<tool_call name="Bash">{"command":…}</tool_call>（2027-01-02 实拍：
  * 模型把工具名写进开标签属性、参数直接是 JSON 对象，还常缺 </tool_call>）。
- * 工具名取 name 属性；没有 name 时按本轮 tools 的 schema 唯一匹配推断。
+ * 旧 tool-bridge 的口径（v0.21.0 重写时丢了）：属性本身也是参数
+ * （<tool_call name="Bash" command="ls"> / arguments="{"command":"ls"}"），
+ * 属性值可含 '>' / 未转义引号、开标签可漏写 '>'；name 缺失时按本轮 tools 的
+ * schema 唯一匹配推断。
  */
 function extractAttributeToolBlocks(text, calls, tools) {
-  if (!text.includes("<tool_call")) return text
+  if (!TOOL_OPEN_ONE_RE.test(text)) return text
   let out = ""
   let pos = 0
-  const re = /<tool_call\s+([^<>]*)>/gi
-  let m
-  while ((m = re.exec(text))) {
-    const open = m.index
-    const attrs = m[1]
-    let p = open + m[0].length
-    while (p < text.length && /\s/.test(text[p])) p += 1
-    if (text[p] !== "{" || afterQuote(text, open)) continue
-    const end = scanJsonObjectEnd(text, p)
-    const truncated = end < 0
-    const candidate = truncated ? text.slice(p) : text.slice(p, end)
-    let args = null
-    try {
-      args = parseJsonLoose(candidate)
-    } catch {
-      /* fall through */
+  let searchFrom = 0
+  for (;;) {
+    const open = findToolOpen(text, searchFrom)
+    if (open < 0) break
+    searchFrom = open + 1
+    if (afterQuote(text, open)) continue
+    const tag = scanToolOpenTag(text, open)
+    if (!tag || tag.attrs.length === 0) continue
+
+    // 属性作参数：arguments/args/input/parameters 展开成参数表，其余属性（name 除外）直接当参数
+    let attrName = ""
+    const attrArgs = {}
+    for (const [key, raw] of tag.attrs) {
+      if (!key) continue
+      if (ARG_ATTR_KEYS.has(key)) {
+        try {
+          const parsed = parseJsonLoose(raw)
+          if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+            Object.assign(attrArgs, parsed)
+            continue
+          }
+        } catch {
+          /* 当普通属性值 */
+        }
+      }
+      if (key === "name" && !attrName) {
+        attrName = String(raw).trim()
+        continue
+      }
+      attrArgs[key] = raw
     }
-    if ((!args || typeof args !== "object" || Array.isArray(args)) && truncated) {
+
+    // 开标签后面若跟 JSON 对象，解析为参数（JSON 内的优先）
+    let p = tag.end + 1
+    while (p < text.length && /\s/.test(text[p])) p += 1
+    let bodyArgs = null
+    let consumedEnd = tag.end + 1
+    if (text[p] === "{") {
+      const end = scanJsonObjectEnd(text, p)
+      const truncated = end < 0
+      const candidate = truncated ? text.slice(p) : text.slice(p, end)
+      let parsed = null
       try {
-        args = parseJsonLoose(completeTruncatedJson(candidate.replace(DSML_ANY_TAG_RE, "")))
+        parsed = parseJsonLoose(candidate)
       } catch {
-        /* ignore */
+        /* fall through */
+      }
+      if ((!parsed || typeof parsed !== "object" || Array.isArray(parsed)) && truncated) {
+        try {
+          parsed = parseJsonLoose(completeTruncatedJson(candidate.replace(DSML_ANY_TAG_RE, "")))
+        } catch {
+          /* ignore */
+        }
+      }
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        bodyArgs = unwrapArgumentShell(parsed)
+        consumedEnd = truncated ? text.length : end
       }
     }
-    if (!args || typeof args !== "object" || Array.isArray(args)) continue
-    args = unwrapArgumentShell(args)
-    let name = attrValue(attrs, "name").trim()
+
+    const args = bodyArgs === null ? attrArgs : { ...attrArgs, ...bodyArgs }
+    let name = attrName
+    if (!name && bodyArgs) name = inferToolName(bodyArgs, tools) || ""
     if (!name) name = inferToolName(args, tools) || ""
     if (!name) continue
-    let consumedEnd = truncated ? text.length : end
-    const closeMatch = /^\s*<\/tool_call\s*>/i.exec(text.slice(consumedEnd))
-    if (closeMatch) consumedEnd += closeMatch[0].length
+
+    let q = consumedEnd
+    while (q < text.length && /\s/.test(text[q])) q += 1
+    const closeLen = matchToolCloseAt(text, q)
+    if (closeLen > 0) consumedEnd = q + closeLen
+
     out += text.slice(pos, open)
     calls.push({ name, arguments: args })
     // 块尾紧邻的幻觉闭合标签同样顺手吞掉（issue #41）
     pos = skipOrphanCloseTag(text, consumedEnd)
-    re.lastIndex = pos
+    searchFrom = pos
   }
   if (pos === 0) return text
   return out + text.slice(pos)
@@ -743,13 +881,13 @@ function extractClosedToolBlocks(text, calls, tools) {
     sawCall = false
     const open = findToolOpen(text, pos)
     if (open < 0) break
-    const afterOpen = plainToolOpenEnd(text, open)
-    if (afterOpen < 0) {
-      // 带属性的开标签由 extractAttributeToolBlocks 负责
+    const openTag = scanToolOpenTag(text, open)
+    if (!openTag) {
       out += text.slice(pos, open + 1)
       pos = open + 1
       continue
     }
+    const afterOpen = openTag.end + 1
     // 闭合标签不能用 indexOf 直接找：JSON 字符串里的 </tool_call> 字面量会提前截断
     // （2027-01-02 实拍：command 是含 <tool_call>/</tool_call> 字面量的测试脚本）。
     // 先用字符串感知的括号配对找到 JSON 结束位置，再确认后面紧跟 </tool_call>。
@@ -897,12 +1035,12 @@ function extractUnclosedToolBlocks(text, calls, tools) {
   let last = 0
   let idx = findToolOpen(text, 0)
   while (idx >= 0) {
-    const afterOpen = plainToolOpenEnd(text, idx)
-    if (afterOpen < 0) {
-      // 带属性的开标签由 extractAttributeToolBlocks 负责
+    const openTag = scanToolOpenTag(text, idx)
+    if (!openTag) {
       idx = findToolOpen(text, idx + 1)
       continue
     }
+    const afterOpen = openTag.end + 1
     let p = afterOpen
     while (p < text.length && /\s/.test(text[p])) p += 1
     const fence = /^```(?:json)?\s*/i.exec(text.slice(p, p + 16))
