@@ -103,7 +103,7 @@ test("prepareTextBridgeRequest：历史 tool_calls / tool 结果摊平成文本"
   assert.equal(assistant.tool_calls, undefined)
   assert.equal(assistant.content, '<tool_call>{"name":"read","arguments":{"path":"/tmp/a.txt"}}</tool_call>')
   const toolMsg = out.messages[4]
-  assert.equal(toolMsg.content, "<tool_result>hello</tool_result>")
+  assert.equal(toolMsg.content, '<tool_result name="read">hello</tool_result>')
   assert.equal(out.messages[5].content, "继续")
 })
 
@@ -150,6 +150,51 @@ test("prepareTextBridgeRequest：Anthropic 形态 tool_choice:{type:none} 同样
   assert.deepEqual(out.messages.map((m) => m.role), ["system", "user"])
   assert.equal(out.messages[1].content, "hi")
   assert.equal(out.tools, undefined)
+})
+
+test("prepareTextBridgeRequest：历史里 0.20.x 残留的旧协议文本被剥掉，正文保留", () => {
+  const legacy =
+    "【以下是系统追加的工具调用协议，不是工具结果，也不是对话内容】\n" +
+    "【工具调用协议】\n" +
+    "旧版协议正文"
+  const json = {
+    model: MODEL,
+    messages: [
+      { role: "system", content: "persona" },
+      { role: "user", content: "读文件\n\n" + legacy },
+      { role: "assistant", content: [{ type: "text", text: "好的\n\n" + legacy }] },
+      { role: "user", content: "继续" },
+    ],
+    tools: [TOOL_READ],
+  }
+  const out = prepareTextBridgeRequest(json)
+  assert.equal(JSON.stringify(out.messages).includes("【工具调用协议】"), false)
+  assert.match(out.messages[1].content, /persona/)
+  const userMsg = out.messages.find((m) => m.content === "读文件")
+  assert.ok(userMsg, "残留协议被剥掉后正文保留")
+  const assistant = out.messages.find((m) => m.role === "assistant")
+  assert.equal(assistant.content[0].text, "好的")
+  assert.equal(JSON.stringify(out.messages).includes("旧版协议正文"), false)
+})
+
+test("prepareTextBridgeRequest：assistant 历史里的 function_call 键被清掉", () => {
+  const json = {
+    model: MODEL,
+    messages: [
+      { role: "user", content: "读文件" },
+      {
+        role: "assistant",
+        content: "",
+        tool_calls: [{ id: "c1", type: "function", function: { name: "read", arguments: '{"path":"/tmp/a.txt"}' } }],
+        function_call: { name: "read", arguments: "{}" },
+      },
+    ],
+    tools: [TOOL_READ],
+  }
+  const out = prepareTextBridgeRequest(json)
+  const assistant = out.messages.find((m) => m.role === "assistant")
+  assert.equal(assistant.function_call, undefined)
+  assert.equal(assistant.tool_calls, undefined)
 })
 
 test("prepareTextBridgeRequest：无 messages 原样返回同一对象", () => {
@@ -641,6 +686,92 @@ test("extractTextBridgeCalls：没有 tools 信息时，带 arguments 键的裸 
   assert.equal(calls.length, 1)
   assert.deepEqual(calls[0], { name: "Bash", arguments: { command: "ls" } })
   assert.equal(text, "")
+})
+
+test("restoreTextBridgeCompletion：无外层壳的裸 <parameter> 块也能还原（issue #54 实拍 2）", () => {
+  const json = {
+    choices: [
+      {
+        index: 0,
+        finish_reason: "stop",
+        message: {
+          role: "assistant",
+          content:
+            '现在更新记忆。 <parameter name="arguments">{"file_path":"C:\\Users\\demo\\MEMORY.md","limit":10}</parameter> ' +
+            '<parameter name="name">read</parameter>',
+        },
+      },
+    ],
+  }
+  const out = restoreTextBridgeCompletion(json, [TOOL_READ])
+  assert.equal(out.choices[0].finish_reason, "tool_calls")
+  const msg = out.choices[0].message
+  assert.equal(msg.content, "现在更新记忆。")
+  assert.equal(msg.tool_calls.length, 1)
+  assert.equal(msg.tool_calls[0].function.name, "read")
+  assert.deepEqual(JSON.parse(msg.tool_calls[0].function.arguments), {
+    file_path: "C:\\Users\\demo\\MEMORY.md",
+    limit: 10,
+  })
+})
+
+// ---------------------------------------------------------------------------
+// 对齐 0.20.15：出口统一拆壳 / hybrid 优先 / 正文空白 / 工具结果名
+// ---------------------------------------------------------------------------
+
+test("extractTextBridgeCalls：属性式 / DSML / classic / hybrid 路径都做出口拆壳（issue #35）", () => {
+  const D = "｜▁DSML▁｜"
+  const classicOpen = "<\uff5ctool\u2581call\u2581begin\uff5c>"
+  const classicEnd = "<\uff5ctool\u2581call\u2581end\uff5c>"
+  const expectArgs = { command: "ls", description: "d" }
+  const cases = [
+    [
+      "属性式 arguments 壳",
+      '<tool_call name="Bash" arguments=\'{"arguments":{"command":"ls","description":"d"}}\'></tool_call>',
+    ],
+    [
+      "DSML parameter arguments 对象壳",
+      `<${D} invoke name="Bash"><${D} parameter name="arguments" string="false">{"command":"ls","description":"d"}</${D} parameter></${D} invoke>`,
+    ],
+    [
+      "DSML parameter arguments 字符串壳",
+      `<${D} invoke name="Bash"><${D} parameter name="arguments" string="true">{"command":"ls","description":"d"}</${D} parameter></${D} invoke>`,
+    ],
+    [
+      "classic arguments 壳",
+      classicOpen + 'function«Bash»arguments«{"arguments":{"command":"ls","description":"d"}}»' + classicEnd,
+    ],
+    [
+      "hybrid arguments 壳",
+      `<tool_call>{"name":"Bash"</${D} parameter><${D} parameter name="arguments" string="true">{"arguments":{"command":"ls","description":"d"}}</${D} parameter></${D} invoke>`,
+    ],
+  ]
+  for (const [label, src] of cases) {
+    const { text, calls } = extractTextBridgeCalls(src, [TOOL_BASH])
+    assert.equal(calls.length, 1, label)
+    assert.equal(calls[0].name, "Bash", label)
+    assert.deepEqual(calls[0].arguments, expectArgs, label)
+    assert.equal(text, "", label)
+  }
+})
+
+test("extractTextBridgeCalls：整个调用对象被塞进 arguments 时属性式路径也能拆干净（Claude Bash 校验报错回归）", () => {
+  const src =
+    '<tool_call name="Bash" arguments=\'{"name":"Bash","arguments":{"command":"ls","description":"d"}}\'></tool_call>'
+  const { text, calls } = extractTextBridgeCalls(src, [TOOL_BASH])
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].name, "Bash")
+  assert.deepEqual(calls[0].arguments, { command: "ls", description: "d" })
+  assert.equal("name" in calls[0].arguments, false)
+  assert.equal("arguments" in calls[0].arguments, false)
+  assert.equal(text, "")
+})
+
+test("extractTextBridgeCalls：没有工具块时正文原样返回（不 trim / 不压空行）", () => {
+  const raw = "第一段\n\n\n第二段   "
+  const { text, calls } = extractTextBridgeCalls(raw)
+  assert.equal(calls.length, 0)
+  assert.equal(text, raw)
 })
 
 // ---------------------------------------------------------------------------
@@ -1550,6 +1681,21 @@ test("restoreTextBridgeResponse：流式正文里提到 <parameter 字样不丢�
   const frames = await collectSseFrames(src, { tools: [TOOL_BASH, TOOL_READ] })
   assert.equal(frames.map((c) => c?.delta?.content ?? "").join(""), full)
   assert.equal(frames.flatMap((c) => c?.delta?.tool_calls ?? []).length, 0)
+})
+
+test("restoreTextBridgeResponse：流式属性式块 arguments 套整个调用对象也能拆壳（Claude Bash 报错回归）", async () => {
+  const full =
+    '<tool_call name="Bash" arguments=\'{"name":"Bash","arguments":{"command":"ls","description":"d"}}\'></tool_call>'
+  let src = ""
+  for (let i = 0; i < full.length; i += 6) src += `data: ${sseChunk({ content: full.slice(i, i + 6) })}\n\n`
+  src += `data: ${sseChunk({}, "stop")}\n\ndata: [DONE]\n\n`
+  const frames = await collectSseFrames(src, { tools: [TOOL_BASH] })
+  const calls = frames.flatMap((c) => c?.delta?.tool_calls ?? [])
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].function.name, "Bash")
+  assert.deepEqual(JSON.parse(calls[0].function.arguments), { command: "ls", description: "d" })
+  assert.equal(frames.find((c) => c?.finish_reason).finish_reason, "tool_calls")
+  assert.equal(frames.map((c) => c?.delta?.content ?? "").join(""), "")
 })
 
 // ---------------------------------------------------------------------------

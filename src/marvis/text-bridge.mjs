@@ -243,6 +243,38 @@ export function buildToolBridgeText(tools, toolChoice = null) {
   )
 }
 
+// 0.20.x 旧协议曾注入在 user 消息末尾（「【工具调用协议】」）。历史里残留的旧协议
+// 会跟着对话回到新请求，和新的 text bridge 协议叠加、诱导模型复述；照 0.20.x 口径剥掉。
+const LEGACY_BRIDGE_PROMPT_HEADER = "【以下是系统追加的工具调用协议，不是工具结果，也不是对话内容】\n"
+const LEGACY_BRIDGE_PROMPT_MARK = "【工具调用协议】"
+
+function stripLegacyBridgePrompt(text) {
+  if (typeof text !== "string" || !text) return text
+  let cut = text.lastIndexOf(LEGACY_BRIDGE_PROMPT_HEADER)
+  if (cut < 0) cut = text.lastIndexOf(LEGACY_BRIDGE_PROMPT_MARK)
+  if (cut < 0) return text
+  return text.slice(0, cut).replace(/\s+$/, "")
+}
+
+/** 剥掉一条消息内容里的旧协议残留（string 或 text block 数组）；没改动返回原引用 */
+function stripLegacyBridgePromptsFromContent(content) {
+  if (typeof content === "string") return stripLegacyBridgePrompt(content)
+  if (!Array.isArray(content)) return content
+  let changed = false
+  const out = content.slice()
+  for (let i = out.length - 1; i >= 0; i -= 1) {
+    const block = out[i]
+    if (!block || typeof block.text !== "string") continue
+    const stripped = stripLegacyBridgePrompt(block.text)
+    if (stripped === block.text) continue
+    changed = true
+    if (stripped) out[i] = { ...block, text: stripped }
+    else out.splice(i, 1)
+    break
+  }
+  return changed ? out : content
+}
+
 /**
  * Rewrite a chat-completions request body for the text bridge.
  * Returns the same object when nothing applies (no messages array).
@@ -264,7 +296,7 @@ export function prepareTextBridgeRequest(json) {
       continue
     }
     if (message.role === "system" || message.role === "developer") {
-      const text = textOf(message.content).trim()
+      const text = textOf(stripLegacyBridgePromptsFromContent(message.content)).trim()
       if (text) systemTexts.push(text)
       continue
     }
@@ -273,12 +305,16 @@ export function prepareTextBridgeRequest(json) {
 
   // Flatten history: assistant tool_calls become text blocks; tool results become user text.
   const flat = []
+  /** tool_call_id → 工具名（角色 tool 的结果消息靠它标出是哪个工具的结果） */
+  const callNames = new Map()
   for (const rawMessage of rest) {
     if (!rawMessage || typeof rawMessage !== "object") {
       flat.push(rawMessage)
       continue
     }
     let message = rawMessage
+    const strippedContent = stripLegacyBridgePromptsFromContent(message.content)
+    if (strippedContent !== message.content) message = { ...message, content: strippedContent }
     if (message.role === "assistant") {
       // 历史 assistant 正文里泄漏的 DSML 标记每轮清洗（否则模型照着学）
       const content = sanitizeLeakedHistoryContent(message.content, tools)
@@ -296,15 +332,17 @@ export function prepareTextBridgeRequest(json) {
           try {
             args = JSON.parse(args)
           } catch {
-            /* keep the raw string */
+            args = {}
           }
         }
         if (args === undefined || args === null) args = {}
+        if (typeof call.id === "string" && call.id !== "") callNames.set(call.id, name)
         blocks.push(TC_OPEN + JSON.stringify({ name, arguments: args }) + TC_CLOSE)
       }
       const parts = [textOf(message.content).trim(), ...blocks].filter(Boolean)
       const clone = { ...message }
       delete clone.tool_calls
+      delete clone.function_call
       flat.push({ ...clone, content: parts.join("\n") })
       continue
     }
@@ -318,7 +356,11 @@ export function prepareTextBridgeRequest(json) {
     }
     if (message.role === "tool" || message.role === "function") {
       const body = textOf(message.content).trim()
-      flat.push({ role: "user", content: "<tool_result>" + body + "</tool_result>" })
+      const toolName =
+        callNames.get(message.tool_call_id) ||
+        (typeof message.name === "string" ? message.name.trim() : "")
+      const open = toolName ? `<tool_result name="${toolName.replace(/"/g, "&quot;")}">` : "<tool_result>"
+      flat.push({ role: "user", content: open + body + "</tool_result>" })
       continue
     }
     flat.push(message)
@@ -1306,18 +1348,20 @@ function extractUnclosedToolBlocks(text, calls, tools) {
     const candidate = truncated ? text.slice(p) : text.slice(p, end)
     let consumedEnd = truncated ? text.length : end
     let call = callFromJson(candidate, tools)
-    if (!call && truncated) {
-      // 截断块尾部可能粘着 DSML 标签：先剥掉再补全括号
-      call = callFromJson(completeTruncatedJson(candidate.replace(DSML_ANY_TAG_RE, "")), tools)
-    }
     if (!call) {
       // 混合形态兜底（0.20.x extractHybridToolDsmlCall）：
-      // <tool_call>{"name":"Bash 中途切 DSML parameter 块
+      // <tool_call>{"name":"Bash 中途切 DSML parameter 块。
+      // 必须在「剥掉 DSML 标签再补括号」之前试：后者会把 parameter 块里的 JSON
+      // 拼成残缺但可被宽松解析的 JSON，抢在 hybrid 之前产出 name 带垃圾的错调用。
       const hybrid = extractHybridToolDsmlCall(text, p, tools)
       if (hybrid) {
         call = hybrid.call
         consumedEnd = hybrid.end
       }
+    }
+    if (!call && truncated) {
+      // 截断块尾部可能粘着 DSML 标签：先剥掉再补全括号
+      call = callFromJson(completeTruncatedJson(candidate.replace(DSML_ANY_TAG_RE, "")), tools)
     }
     if (!call || afterQuote(text, idx)) {
       idx = findToolOpen(text, afterOpen)
@@ -1581,7 +1625,8 @@ function extractLooseParameterCalls(text, calls, tools) {
  * @returns {{ text: string, calls: { name: string, arguments: Record<string, unknown> }[] }}
  */
 export function extractTextBridgeCalls(input, tools = null) {
-  let text = String(input ?? "")
+  const original = String(input ?? "")
+  let text = original
   const calls = []
 
   text = extractAttributeToolBlocks(text, calls, tools)
@@ -1598,7 +1643,15 @@ export function extractTextBridgeCalls(input, tools = null) {
 
   text = stripOrphanCloseTags(text)
 
-  return { text: text.replace(/^\s+|\s+$/g, ""), calls: filterKnownToolNames(calls, tools) }
+  const knownCalls = filterKnownToolNames(calls, tools).map((call) => {
+    // 出口统一拆壳（0.20.x parseBridgedToolCalls 口径）：JSON / 属性式 / DSML / classic /
+    // hybrid 全部路径都过一遍 schema 感知拆壳；模型把整个调用对象塞进 arguments 时
+    // 能拆干净（否则下游工具会收到 {name, arguments} 两个意外参数、缺必填参数）。
+    const args = unwrapArgumentShell(call.arguments, schemaHasParamFor(call.name, tools))
+    return args === call.arguments ? call : { ...call, arguments: args }
+  })
+  if (text === original) return { text: original, calls: knownCalls }
+  return { text: text.replace(/\n{3,}/g, "\n\n").replace(/^\s+|\s+$/g, ""), calls: knownCalls }
 }
 
 function openAiToolCalls(calls, startIndex = 0) {
@@ -1614,7 +1667,7 @@ function openAiToolCalls(calls, startIndex = 0) {
 }
 
 function hasBridgeMarkers(text) {
-  return TOOL_OPEN_ONE_RE.test(text) || /DSML/i.test(text) || text.includes("｜")
+  return TOOL_OPEN_ONE_RE.test(text) || /DSML/i.test(text) || text.includes("｜") || /<parameter\b/i.test(text)
 }
 
 /** Non-stream completion: rewrite content into text + tool_calls when bridge blocks are found. */
