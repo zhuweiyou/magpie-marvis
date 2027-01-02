@@ -782,14 +782,19 @@ test("restoreTextBridgeCompletion：整条裸参数 JSON 还原成 tool_calls（
   assert.equal(out.choices[0].message.tool_calls[0].function.name, "run_code")
 })
 
-test("prepareTextBridgeRequest：协议文本明确禁止裸 JSON / 字段描述 / 残缺片段", () => {
+test("prepareTextBridgeRequest：协议文本明确要求标准 <tool_call> JSON 格式，禁止裸 JSON / 字段描述 / 残缺片段", () => {
   const out = prepareTextBridgeRequest({
     model: MODEL,
     messages: [{ role: "user", content: "hi" }],
     tools: [TOOL_RUN_CODE],
   })
-  assert.match(out.messages[1].content, /bare arguments JSON object/)
-  assert.match(out.messages[1].content, /partial JSON fragment/)
+  const intro = out.messages[1].content
+  assert.match(intro, /<tool_call>\{"name":"<tool_name>","arguments":\{\}\}<\/tool_call>/)
+  assert.match(intro, /exactly two keys/)
+  assert.match(intro, /no Markdown code fence/)
+  assert.match(intro, /Tool call format reminder/)
+  assert.match(intro, /bare arguments JSON object/)
+  assert.match(intro, /partial JSON fragment/)
 })
 
 // ---------------------------------------------------------------------------
