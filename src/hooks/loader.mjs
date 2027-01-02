@@ -317,7 +317,13 @@ export function loaderHook(input, options = {}) {
          */
         const unpackResponse = async (res) => {
           let out = res
-          if (bridgedThisRequest) out = await restoreTextBridgeResponse(res, { wantsStream: requestJson?.stream === true })
+          if (bridgedThisRequest) {
+            out = await restoreTextBridgeResponse(res, {
+              wantsStream: requestJson?.stream === true,
+              // 无 name 块要按本轮 tools 的 schema 唯一匹配推断工具名
+              tools: requestJson?.tools,
+            })
+          }
           const ct = out.headers.get("content-type") ?? ""
           const isSse = /event-stream|text\/plain/i.test(ct) && out.body
           if (isSse) {

@@ -22,6 +22,22 @@ const TOOL_READ = {
     parameters: { type: "object", properties: { path: { type: "string" } } },
   },
 }
+const TOOL_BASH = {
+  type: "function",
+  function: {
+    name: "Bash",
+    description: "执行命令",
+    parameters: {
+      type: "object",
+      properties: {
+        command: { type: "string" },
+        description: { type: "string" },
+        timeout: { type: "number" },
+      },
+      required: ["command"],
+    },
+  },
+}
 
 // ---------------------------------------------------------------------------
 // 请求侧：prepareTextBridgeRequest
@@ -212,6 +228,49 @@ test("extractTextBridgeCalls：不是 JSON 的 <tool_call> 文本原样保留", 
   assert.equal(text, src)
 })
 
+test("extractTextBridgeCalls：无 name 块按本轮 tools schema 唯一匹配推断工具名（2027-01-02 实拍）", () => {
+  const src = '<tool_call>{"command":"gh issue view 41","description":"查看 issue 41 内容"}</tool_call>'
+  const { text, calls } = extractTextBridgeCalls(src, [TOOL_BASH, TOOL_READ])
+  assert.equal(text, "")
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].name, "Bash")
+  assert.deepEqual(calls[0].arguments, { command: "gh issue view 41", description: "查看 issue 41 内容" })
+})
+
+test("extractTextBridgeCalls：无 name 块没有 tools 时不猜（原样保留）", () => {
+  const src = '<tool_call>{"command":"ls"}</tool_call>'
+  const { text, calls } = extractTextBridgeCalls(src)
+  assert.equal(calls.length, 0)
+  // </tool_call> 残留会被 stripOrphanCloseTags 剥掉，块本身原样保留
+  assert.equal(text, '<tool_call>{"command":"ls"}')
+})
+
+test("extractTextBridgeCalls：无 name 块匹配多个工具时不猜", () => {
+  const toolA = {
+    type: "function",
+    function: { name: "A", parameters: { type: "object", properties: { command: { type: "string" } }, required: ["command"] } },
+  }
+  const toolB = {
+    type: "function",
+    function: { name: "B", parameters: { type: "object", properties: { command: { type: "string" } }, required: ["command"] } },
+  }
+  const src = '<tool_call>{"command":"ls"}</tool_call>'
+  const { text, calls } = extractTextBridgeCalls(src, [toolA, toolB])
+  assert.equal(calls.length, 0)
+  assert.equal(text, '<tool_call>{"command":"ls"}')
+})
+
+test("extractTextBridgeCalls：未闭合的无 name 块连发（2027-01-02 实拍）按 schema 推断还原", () => {
+  const src =
+    '<tool_call>{"command":"gh issue view 41 --repo zhuweiyou/magpie-marvis 2>&1 | head -60","description":"查看 issue 41 内容"}\n' +
+    '<tool_call>{"command":"cd /demo/proj && grep -n \\"sawCall\\" src/marvis/text-bridge.mjs","description":"定位 sawCall 使用点"}'
+  const { text, calls } = extractTextBridgeCalls(src, [TOOL_BASH, TOOL_READ])
+  assert.equal(calls.length, 2)
+  assert.equal(calls[0].name, "Bash")
+  assert.equal(calls[1].name, "Bash")
+  assert.equal(text, "")
+})
+
 test("extractTextBridgeCalls：引号字符串里的 <tool_call> 字面量不当成调用（2027-01-02 实拍）", () => {
   const src =
     'test("x", () => {\n' +
@@ -299,6 +358,14 @@ test("extractTextBridgeCalls：闭合块尾的幻觉闭合标签被吞掉（issu
   const src = '<tool_call>{"name":"Bash","arguments":{"command":"ls"}}</tool_call>\n\n</result_removed>'
   const { text, calls } = extractTextBridgeCalls(src)
   assert.equal(calls.length, 1)
+  assert.equal(text, "")
+})
+
+test("extractTextBridgeCalls：无 name 块（按 schema 推断）+ 块尾幻觉闭合标签也能吞掉", () => {
+  const src = '<tool_call>{"command":"ls","description":"列目录"}</tool_call>\n</result_removed>'
+  const { text, calls } = extractTextBridgeCalls(src, [TOOL_BASH])
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].name, "Bash")
   assert.equal(text, "")
 })
 
@@ -550,6 +617,41 @@ test("restoreTextBridgeResponse：流式 SSE 把 <tool_call> 正文还原成 too
   assert.ok(!content.includes("<tool_call>"))
 })
 
+test("restoreTextBridgeResponse：流式 SSE 无 name 块按 tools 推断还原成 tool_calls 帧", async () => {
+  const chunk = (delta, finish = null) =>
+    JSON.stringify({
+      id: "x",
+      object: "chat.completion.chunk",
+      model: "m",
+      choices: [{ index: 0, delta, finish_reason: finish }],
+    })
+  const full = '<tool_call>{"command":"ls","description":"列目录"}</tool_call>'
+  let src = ""
+  for (let i = 0; i < full.length; i += 8) src += `data: ${chunk({ content: full.slice(i, i + 8) })}\n\n`
+  src += `data: ${chunk({}, "stop")}\n\ndata: [DONE]\n\n`
+  const res = new Response(src, { status: 200, headers: { "content-type": "text/event-stream" } })
+  const out = await restoreTextBridgeResponse(res, { wantsStream: true, tools: [TOOL_BASH, TOOL_READ] })
+  const text = await out.text()
+  let finish = null
+  const callsFound = []
+  let content = ""
+  for (const line of text.split("\n")) {
+    if (!line.startsWith("data:")) continue
+    const p = line.slice(5).trim()
+    if (!p || p === "[DONE]") continue
+    const d = JSON.parse(p)
+    const ch = d.choices?.[0]
+    if (ch?.finish_reason) finish = ch.finish_reason
+    if (typeof ch?.delta?.content === "string") content += ch.delta.content
+    for (const tc of ch?.delta?.tool_calls ?? []) callsFound.push(tc)
+  }
+  assert.equal(finish, "tool_calls")
+  assert.equal(callsFound.length, 1)
+  assert.equal(callsFound[0].function.name, "Bash")
+  assert.deepEqual(JSON.parse(callsFound[0].function.arguments), { command: "ls", description: "列目录" })
+  assert.equal(content, "")
+})
+
 test("restoreTextBridgeResponse：流式 SSE 里正文含 <tool_call> 字样 + 真块时仍能还原成 tool_calls 帧", async () => {
   const chunk = (delta, finish = null) =>
     JSON.stringify({
@@ -744,6 +846,41 @@ test("loader：非流式桥接响应——正文里的 <tool_call> 还原成标�
       assert.equal(msg.tool_calls[0].function.name, "read")
       assert.deepEqual(JSON.parse(msg.tool_calls[0].function.arguments), { path: "/tmp/a.txt" })
       assert.equal(msg.content, null)
+    },
+    toolsBody,
+  )
+})
+
+test("loader：响应里的无 name 块按本轮 tools schema 推断还原（2027-01-02 实拍）", async () => {
+  const toolsBody = () => ({
+    model: MODEL,
+    messages: [{ role: "user", content: "看 issue 41" }],
+    tools: [TOOL_BASH, TOOL_READ],
+  })
+  const upstream = {
+    id: "chatcmpl-x",
+    object: "chat.completion",
+    choices: [
+      {
+        index: 0,
+        finish_reason: "stop",
+        message: {
+          role: "assistant",
+          content: '<tool_call>{"command":"ls","description":"列目录"}</tool_call>',
+        },
+      },
+    ],
+  }
+  await withHarness(
+    () => new Response(JSON.stringify(upstream), { status: 200, headers: { "content-type": "application/json" } }),
+    async ({ response }) => {
+      assert.equal(response.status, 200)
+      const parsed = await response.json()
+      const msg = parsed.choices[0].message
+      assert.equal(parsed.choices[0].finish_reason, "tool_calls")
+      assert.equal(msg.tool_calls.length, 1)
+      assert.equal(msg.tool_calls[0].function.name, "Bash")
+      assert.deepEqual(JSON.parse(msg.tool_calls[0].function.arguments), { command: "ls", description: "列目录" })
     },
     toolsBody,
   )
