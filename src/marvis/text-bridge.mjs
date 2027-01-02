@@ -332,7 +332,7 @@ export function prepareTextBridgeRequest(json) {
           try {
             args = JSON.parse(args)
           } catch {
-            args = {}
+            /* keep the raw string */
           }
         }
         if (args === undefined || args === null) args = {}
