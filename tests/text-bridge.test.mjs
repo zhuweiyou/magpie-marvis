@@ -14,6 +14,24 @@ import {
 } from "../src/marvis/text-bridge.mjs"
 
 const MODEL = "main-auto"
+const TOOL_POWERSHELL = {
+  type: "function",
+  function: {
+    name: "PowerShell",
+    description: "执行 PowerShell 命令",
+    parameters: {
+      type: "object",
+      properties: {
+        command: { type: "string" },
+        description: { type: "string" },
+        timeout: { type: "integer" },
+      },
+      required: ["command"],
+    },
+  },
+}
+const POWERSHELL_COMMAND = String.raw`$env:HTTPS_PROXY=""; $env:HTTP_PROXY=""; gcloud compute instances describe demo-instance --zone=us-central1-a --project=demo-project-id --format="yaml(metadata,status,networkInterfaces[0].accessConfigs[0].natIP,tags)" 2>&1 | Out-String; "=== PROJECT METADATA ==="; gcloud compute project-info describe --project=demo-project-id --format="yaml(commonInstanceMetadata)" 2>&1 | Out-String`
+const POWERSHELL_SAMPLE = String.raw`<toolcall>{"name":"PowerShell","arguments":{"command":"${POWERSHELL_COMMAND}","description":"检查实例与项目元数据（OS Login / ssh keys）","timeout":120000}}</toolcall>`
 const TOOL_READ = {
   type: "function",
   function: {
@@ -73,6 +91,7 @@ test("prepareTextBridgeRequest：tools 折成协议文本进前置 user，tools 
   assert.equal(out.messages[1].role, "user")
   assert.match(out.messages[1].content, /## Tools \(text bridge\)/)
   assert.match(out.messages[1].content, /- read/)
+  assert.match(out.messages[1].content, /escape every literal double quote/)
   assert.match(out.messages[1].content, /parameters: /)
   assert.equal(out.messages[2].content, "读文件")
   assert.equal(out.tools, undefined)
@@ -1369,6 +1388,118 @@ test("restoreTextBridgeResponse：流式 SSE 里未闭合 <tool_call> 块也能�
     timeout: 600000,
   })
   assert.equal(content, "")
+})
+
+test("extractTextBridgeCalls：<toolcall> 变体与 PowerShell 裸双引号脱敏样本可还原", () => {
+  const incomplete = '<toolcall>{"command":"echo demo"'
+  const inferred = extractTextBridgeCalls(incomplete, [TOOL_POWERSHELL, TOOL_READ])
+  assert.deepEqual(inferred.calls, [{ name: "PowerShell", arguments: { command: "echo demo" } }])
+  const quoted = "'" + POWERSHELL_SAMPLE + "'"
+  assert.deepEqual(extractTextBridgeCalls(quoted, [TOOL_POWERSHELL]), { text: quoted, calls: [] })
+  const { text, calls } = extractTextBridgeCalls(POWERSHELL_SAMPLE, [TOOL_POWERSHELL])
+  assert.equal(text, "")
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].name, "PowerShell")
+  assert.deepEqual(calls[0].arguments, {
+    command: POWERSHELL_COMMAND,
+    description: "检查实例与项目元数据（OS Login / ssh keys）",
+    timeout: 120000,
+  })
+
+  const completion = restoreTextBridgeCompletion({
+    choices: [{
+      index: 0,
+      finish_reason: "stop",
+      message: { role: "assistant", content: POWERSHELL_SAMPLE },
+    }],
+  }, [TOOL_POWERSHELL])
+  assert.equal(completion.choices[0].finish_reason, "tool_calls")
+  assert.equal(completion.choices[0].message.content, null)
+  const toolCall = completion.choices[0].message.tool_calls[0]
+  assert.equal(toolCall.function.name, "PowerShell")
+  assert.deepEqual(JSON.parse(toolCall.function.arguments).command, POWERSHELL_COMMAND)
+})
+
+test("extractTextBridgeCalls：schema 外键、重复键与伪装键一律拒绝猜测", () => {
+  const cases = [
+    '<toolcall>{"name":"PowerShell","arguments":{"command":"echo "a", "description": "y" end"}}</toolcall>',
+    String.raw`<toolcall>{"name":"PowerShell","arguments":{"command":"echo "a"","extr\u0061":"two"}}</toolcall>`,
+    '<toolcall>{"name":"PowerShell","arguments":{"command":"echo "a"","timeout":true}}</toolcall>',
+    '<toolcall>{"name":"PowerShell","arguments":{"command":"echo "a" b","path":"p"}}</toolcall>',
+    '<toolcall>{"name":"PowerShell","arguments":{"command":"echo "a" b","extra":"q","description":"d"}}</toolcall>',
+    '<toolcall>{"name":"PowerShell","arguments":{"command":"echo "a"","description":"d","extra":"q"}}</toolcall>',
+    '<toolcall>{"name":"PowerShell","arguments":{"command":"echo "x", "description": "y" end","description":"d"}}</toolcall>',
+    String.raw`<toolcall>{"name":"PowerShell","arguments":{"command":"curl -d '{"a":"b"}' https://example.test","description":"d"}}</toolcall>`,
+  ]
+  for (const raw of cases) {
+    const result = extractTextBridgeCalls(raw, [TOOL_POWERSHELL, TOOL_READ])
+    assert.equal(result.calls.length, 0)
+    assert.equal(result.text, raw)
+  }
+})
+
+test("extractTextBridgeCalls：值内 PowerShell 括号与数组索引不截断", () => {
+  const cases = [
+    'if ($x) { Write-Output "done" }',
+    '$a["k"] = 1; $h["key"].Value',
+    String.raw`$h = @{Name="x"; Value=1}`,
+  ]
+  for (const command of cases) {
+    const raw = `<toolcall>{"name":"PowerShell","arguments":{"command":"${command}","description":"d"}}</toolcall>`
+    const { text, calls } = extractTextBridgeCalls(raw, [TOOL_POWERSHELL])
+    assert.deepEqual(extractTextBridgeCalls(raw.replaceAll("toolcall", "tool_call"), [TOOL_POWERSHELL]), { text, calls })
+    assert.equal(text, "")
+    assert.equal(calls.length, 1)
+    assert.deepEqual(calls[0].arguments, { command, description: "d" })
+  }
+})
+
+test("extractTextBridgeCalls：已有转义与裸双引号混合时只修裸引号", () => {
+  const trailing = '<tool_call>{"name":"PowerShell","arguments":{"command":"echo "a" b",}}</tool_call>'
+  assert.equal(extractTextBridgeCalls(trailing, [TOOL_POWERSHELL]).calls[0].arguments.command, 'echo "a" b')
+  const raw = String.raw`<toolcall>{"name":"PowerShell","arguments":{"command":"Write-Output "bare"; $x=\"escaped\"","description":"d"}}</toolcall>`
+  const { text, calls } = extractTextBridgeCalls(raw, [TOOL_POWERSHELL])
+  assert.equal(text, "")
+  assert.equal(calls.length, 1)
+  assert.deepEqual(calls[0].arguments, {
+    command: 'Write-Output "bare"; $x="escaped"',
+    description: "d",
+  })
+})
+
+test("extractTextBridgeCalls：无 schema 时容错不启用，原样保留", () => {
+  for (const tools of [null, [], [{ type: "function", function: { name: "fetch" } }]]) {
+    const result = extractTextBridgeCalls(POWERSHELL_SAMPLE, tools)
+    assert.equal(result.calls.length, 0)
+    assert.equal(result.text, POWERSHELL_SAMPLE)
+  }
+})
+
+test("restoreTextBridgeResponse：脱敏样本跨 chunk 切开标签与参数仍还原", async () => {
+  const stream = async (input) => {
+    let src = ""
+    for (let i = 0; i < input.length; i += 5) {
+      src += "data: " + sseChunk({ content: input.slice(i, i + 5) }) + "\n\n"
+    }
+    src += "data: " + sseChunk({}, "stop") + "\n\ndata: [DONE]\n\n"
+    return collectSseFrames(src, { tools: [TOOL_POWERSHELL] })
+  }
+  const quoted = "示例：'" + POWERSHELL_SAMPLE + "'"
+  const example = await stream(quoted)
+  assert.equal(example.map((frame) => frame.delta?.content).join(""), quoted)
+  assert.ok(!example.some((frame) => frame.delta?.tool_calls))
+  const frames = await stream("检查一下。\n" + POWERSHELL_SAMPLE)
+  const callsFound = frames.flatMap((frame) => frame.delta?.tool_calls ?? [])
+  const content = frames.map((frame) => frame.delta?.content).join("")
+  assert.equal(frames.at(-1).finish_reason, "tool_calls")
+  assert.equal(callsFound.length, 1)
+  assert.equal(callsFound[0].function.name, "PowerShell")
+  assert.deepEqual(JSON.parse(callsFound[0].function.arguments), {
+    command: POWERSHELL_COMMAND,
+    description: "检查实例与项目元数据（OS Login / ssh keys）",
+    timeout: 120000,
+  })
+  assert.ok(!content.includes("<tool"))
 })
 
 test("extractTextBridgeCalls：DSML invoke 块还原成 calls", () => {
