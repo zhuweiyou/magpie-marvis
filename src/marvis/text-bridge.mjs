@@ -19,6 +19,46 @@ const TC_OPEN = "<tool_" + "call>"
 const TC_CLOSE = "</tool_" + "call>"
 const TC_WORD_OPEN = "<tool_" + "call"
 
+// 标签变体（0.20.x tool-bridge 口径，v0.21.0 重写时丢失）：
+//   开标签 <tool_call>（大小写不敏感）、抖动变体 <tool_xxx_call>、杂交 <tool invoke …>
+//   闭标签 </tool_call>、</tool_calls>、</tool invoke>、</task_call>、</call_call> 等
+const TOOL_OPEN_SRC =
+  "(?:[tT][oO][oO][lL]_[cC][aA][lL][lL]|tool_[a-z_]{1,10}_call|[tT][oO][oO][lL]\\s+[iI][nN][vV][oO][kK][eE])"
+const TOOL_OPEN_ONE_RE = new RegExp("<" + TOOL_OPEN_SRC + "(?=[\\s>])")
+const TOOL_OPEN_AT_START_RE = new RegExp("^<" + TOOL_OPEN_SRC + "(?=[\\s>])")
+const TOOL_OPEN_G_RE = new RegExp("<" + TOOL_OPEN_SRC + "(?=[\\s>])", "g")
+const TOOL_CLOSE_BODY_SRC =
+  "(?:[tT][oO][oO][lL]_[cC][aA][lL][lL]|tool[a-z\\s_-]{1,12}calls?|[tT][oO][oO][lL]\\s+[iI][nN][vV][oO][kK][eE]|task_call|call_call)"
+const TOOL_CLOSE_AT_START_RE = new RegExp("^</" + TOOL_CLOSE_BODY_SRC + "\\s*>")
+const TOOL_CLOSE_G_RE = new RegExp("</" + TOOL_CLOSE_BODY_SRC + "\\s*>", "g")
+
+function findToolOpen(text, from = 0) {
+  TOOL_OPEN_G_RE.lastIndex = from
+  const m = TOOL_OPEN_G_RE.exec(text)
+  return m ? m.index : -1
+}
+
+function findToolClose(text, from = 0) {
+  TOOL_CLOSE_G_RE.lastIndex = from
+  const m = TOOL_CLOSE_G_RE.exec(text)
+  return m ? m.index : -1
+}
+
+/** 从 pos 起匹配一个闭合标签，返回其长度（不是闭合标签返回 0） */
+function matchToolCloseAt(text, pos) {
+  const m = TOOL_CLOSE_AT_START_RE.exec(text.slice(pos, pos + 64))
+  return m ? m[0].length : 0
+}
+
+/** 无属性开标签（<tool_call> / <TOOL_CALL> / <tool invoke> …）的收尾 '>' 之后下标；带属性返回 -1 */
+function plainToolOpenEnd(text, lt) {
+  const head = TOOL_OPEN_AT_START_RE.exec(text.slice(lt, lt + 48))
+  if (!head) return -1
+  let i = lt + head[0].length
+  while (i < text.length && (text[i] === " " || text[i] === "\t")) i += 1
+  return text[i] === ">" ? i + 1 : -1
+}
+
 function escapeRe(s) {
   return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
 }
@@ -167,7 +207,7 @@ export function prepareTextBridgeRequest(json) {
       flat.push({ ...clone, content: parts.join("\n") })
       continue
     }
-    if (message.role === "assistant" && typeof message.content === "string" && message.content.includes(TC_CLOSE)) {
+    if (message.role === "assistant" && typeof message.content === "string" && ORPHAN_CLOSE_TAG_ONE_RE.test(message.content)) {
       // 历史里残留的 </tool_call>（上一轮模型复读吐的）会教坏下一轮：剥掉再带进去
       const cleaned = stripOrphanCloseTags(message.content)
       if (cleaned !== message.content) {
@@ -586,32 +626,31 @@ function afterQuote(text, pos) {
 }
 
 /**
- * 剥掉正文里残留的 </tool_call> 闭合标签。
+ * 剥掉正文里残留的闭合标签（标准 </tool_call> 及变体 </tool_calls> / </tool invoke> /
+ * </task_call> / </task_progress> / </call_call>）。
  * 2027-01-02 他人反馈：模型退化复读时正文里刷满 </tool_call>；合法块已被
  * extractClosedToolBlocks 抽走，剩下的闭合标签没有配对开标签，留在正文会被客户端
- * 原样显示，下一轮还会进历史让模型继续复读（滚雪球）。引号里引用的字面量不剥。
+ * 原样显示，下一轮还会进历史让模型继续复读（滚雪球）。引号里引用的字面量不剥；
+ * 变体只在前面没有同名配对开标签时剥（0.20.x 口径，不误伤正常 XML / 模板）。
  */
+const ORPHAN_CLOSE_TAG_SRC =
+  "<\\/([tT][oO][oO][lL]_[cC][aA][lL][lL]|tool[a-z\\s_-]{1,12}calls?|[tT][oO][oO][lL]\\s+[iI][nN][vV][oO][kK][eE]|task_call|task_progress|call_call)\\s*>"
+const ORPHAN_CLOSE_TAG_RE = new RegExp(ORPHAN_CLOSE_TAG_SRC, "g")
+const ORPHAN_CLOSE_TAG_ONE_RE = new RegExp(ORPHAN_CLOSE_TAG_SRC)
+
 function stripOrphanCloseTags(text) {
-  if (!text.includes(TC_CLOSE)) return text
-  let out = ""
-  let pos = 0
-  for (;;) {
-    const i = text.indexOf(TC_CLOSE, pos)
-    if (i < 0) break
-    const before = text[i - 1]
-    const after = text[i + TC_CLOSE.length]
+  if (!ORPHAN_CLOSE_TAG_ONE_RE.test(text)) return text
+  return text.replace(ORPHAN_CLOSE_TAG_RE, (whole, rawName, offset) => {
+    const before = text[offset - 1]
+    const after = text[offset + whole.length]
     const quoted =
       before === "'" || before === '"' || before === "`" || after === "'" || after === '"' || after === "`"
-    if (!quoted) {
-      out += text.slice(pos, i)
-      pos = i + TC_CLOSE.length
-    } else {
-      out += text.slice(pos, i + TC_CLOSE.length)
-      pos = i + TC_CLOSE.length
-    }
-  }
-  out += text.slice(pos)
-  return out
+    if (quoted) return whole
+    if (rawName.toLowerCase() === "tool_call") return ""
+    const escaped = escapeRe(rawName)
+    if (new RegExp("<" + escaped + "(?=[\\s>])", "i").test(text.slice(0, offset))) return whole
+    return ""
+  })
 }
 
 /**
@@ -702,43 +741,58 @@ function extractClosedToolBlocks(text, calls, tools) {
       if (after !== pos) pos = after
     }
     sawCall = false
-    const open = text.indexOf(TC_OPEN, pos)
+    const open = findToolOpen(text, pos)
     if (open < 0) break
+    const afterOpen = plainToolOpenEnd(text, open)
+    if (afterOpen < 0) {
+      // 带属性的开标签由 extractAttributeToolBlocks 负责
+      out += text.slice(pos, open + 1)
+      pos = open + 1
+      continue
+    }
     // 闭合标签不能用 indexOf 直接找：JSON 字符串里的 </tool_call> 字面量会提前截断
     // （2027-01-02 实拍：command 是含 <tool_call>/</tool_call> 字面量的测试脚本）。
     // 先用字符串感知的括号配对找到 JSON 结束位置，再确认后面紧跟 </tool_call>。
-    let p = open + TC_OPEN.length
+    let p = afterOpen
     while (p < text.length && /\s/.test(text[p])) p += 1
     let close = -1
+    let closeLen = 0
     if (text[p] === "{") {
       const end = scanJsonObjectEnd(text, p)
       if (end > 0) {
         let q = end
         while (q < text.length && /\s/.test(text[q])) q += 1
-        if (text.startsWith(TC_CLOSE, q)) close = q
-        else if (!afterQuote(text, open)) {
+        const len = matchToolCloseAt(text, q)
+        if (len > 0) {
+          close = q
+          closeLen = len
+        } else if (!afterQuote(text, open)) {
           // 多吐闭合括号（PR #37 实拍：`...false}}]}],"name":"Bash"}`）：配平点后不是
           // </tool_call>，从 end 往后找闭合标签，整段交给 parseJsonLoose 的 stripExtraClosers 修
-          const nextClose = text.indexOf(TC_CLOSE, end)
-          if (nextClose >= 0 && callFromJson(text.slice(p, nextClose), tools)) close = nextClose
+          const nextClose = findToolClose(text, end)
+          const nextLen = nextClose >= 0 ? matchToolCloseAt(text, nextClose) : 0
+          if (nextClose >= 0 && nextLen > 0 && callFromJson(text.slice(p, nextClose), tools)) {
+            close = nextClose
+            closeLen = nextLen
+          }
         }
       }
     }
     if (close < 0) {
-      out += text.slice(pos, open + TC_OPEN.length)
-      pos = open + TC_OPEN.length
+      out += text.slice(pos, open + 1)
+      pos = open + 1
       continue
     }
     const inner = text.slice(p, close)
     const call = callFromJson(inner, tools)
     if (!call || afterQuote(text, open)) {
-      out += text.slice(pos, open + TC_OPEN.length)
-      pos = open + TC_OPEN.length
+      out += text.slice(pos, open + 1)
+      pos = open + 1
       continue
     }
     out += text.slice(pos, open)
     calls.push(call)
-    pos = close + TC_CLOSE.length
+    pos = close + closeLen
     sawCall = true
   }
   if (sawCall) {
@@ -841,10 +895,15 @@ function scanJsonObjectEnd(text, start) {
 function extractUnclosedToolBlocks(text, calls, tools) {
   let out = ""
   let last = 0
-  let idx = text.indexOf(TC_OPEN)
+  let idx = findToolOpen(text, 0)
   while (idx >= 0) {
-    const after = idx + TC_OPEN.length
-    let p = after
+    const afterOpen = plainToolOpenEnd(text, idx)
+    if (afterOpen < 0) {
+      // 带属性的开标签由 extractAttributeToolBlocks 负责
+      idx = findToolOpen(text, idx + 1)
+      continue
+    }
+    let p = afterOpen
     while (p < text.length && /\s/.test(text[p])) p += 1
     const fence = /^```(?:json)?\s*/i.exec(text.slice(p, p + 16))
     if (fence) {
@@ -852,7 +911,7 @@ function extractUnclosedToolBlocks(text, calls, tools) {
       while (p < text.length && /\s/.test(text[p])) p += 1
     }
     if (text[p] !== "{") {
-      idx = text.indexOf(TC_OPEN, after)
+      idx = findToolOpen(text, afterOpen)
       continue
     }
     const end = scanJsonObjectEnd(text, p)
@@ -860,8 +919,8 @@ function extractUnclosedToolBlocks(text, calls, tools) {
       // JSON 完整：从 JSON 结束位置往后看，下一个 </tool_call> 在下一个 <tool_call> 之前
       // 的是闭合块（extractClosedToolBlocks 已处理或原样保留）。从 end 起找，
       // 避免被 JSON 字符串里的 </tool_call> 字面量误导。
-      const nextClose = text.indexOf(TC_CLOSE, end)
-      const nextOpen = text.indexOf(TC_OPEN, end)
+      const nextClose = findToolClose(text, end)
+      const nextOpen = findToolOpen(text, end)
       if (nextClose >= 0 && (nextOpen < 0 || nextClose < nextOpen)) {
         idx = nextOpen
         continue
@@ -875,7 +934,7 @@ function extractUnclosedToolBlocks(text, calls, tools) {
       call = callFromJson(completeTruncatedJson(candidate.replace(DSML_ANY_TAG_RE, "")), tools)
     }
     if (!call || afterQuote(text, idx)) {
-      idx = text.indexOf(TC_OPEN, after)
+      idx = findToolOpen(text, afterOpen)
       continue
     }
     out += text.slice(last, idx)
@@ -883,7 +942,7 @@ function extractUnclosedToolBlocks(text, calls, tools) {
     last = truncated ? text.length : end
     // 块尾紧邻的幻觉闭合标签也一并吞掉（issue #41）
     if (!truncated) last = skipOrphanCloseTag(text, last)
-    idx = text.indexOf(TC_OPEN, last)
+    idx = findToolOpen(text, last)
   }
   if (last === 0) return text
   return out + text.slice(last)
@@ -965,7 +1024,7 @@ function openAiToolCalls(calls, startIndex = 0) {
 }
 
 function hasBridgeMarkers(text) {
-  return text.includes(TC_WORD_OPEN) || /DSML/i.test(text)
+  return TOOL_OPEN_ONE_RE.test(text) || /DSML/i.test(text)
 }
 
 /** Non-stream completion: rewrite content into text + tool_calls when bridge blocks are found. */

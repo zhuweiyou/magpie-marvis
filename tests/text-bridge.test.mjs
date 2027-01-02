@@ -633,6 +633,54 @@ test("extractTextBridgeCalls：JSON 内多吐闭合括号（}}]}],\"name\"）仍
   assert.ok(r3.text.includes('{"name":"A","arguments":{}},{"name":"B","arguments":{}}'))
 })
 
+// ---------------------------------------------------------------------------
+// 标签变体（0.20.x tool-bridge 有，v0.21.0 重写 text-bridge 时丢失）
+// ---------------------------------------------------------------------------
+
+test("extractTextBridgeCalls：大小写 / 抖动变体 / <tool invoke> 标签块也能还原", () => {
+  const pairs = [
+    ["<TOOL_CALL>", "</TOOL_CALL>"],
+    ["<Tool_Call>", "</Tool_Call>"],
+    ["<tool_plan_call>", "</tool_plan_call>"],
+    ["<tool invoke>", "</tool invoke>"],
+  ]
+  for (const [o, c] of pairs) {
+    const src = o + '{"name":"Bash","arguments":{"command":"ls"}}' + c
+    const { text, calls } = extractTextBridgeCalls(src)
+    assert.equal(calls.length, 1, o)
+    assert.deepEqual(calls[0], { name: "Bash", arguments: { command: "ls" } }, o)
+    assert.equal(text, "", o)
+  }
+})
+
+test("extractTextBridgeCalls：变体开标签的未闭合块也能还原", () => {
+  const src = '<TOOL_CALL>{"name":"Bash","arguments":{"command":"ls"}}'
+  const { text, calls } = extractTextBridgeCalls(src)
+  assert.equal(calls.length, 1)
+  assert.deepEqual(calls[0], { name: "Bash", arguments: { command: "ls" } })
+  assert.equal(text, "")
+})
+
+test("extractTextBridgeCalls：正文孤立的变体闭合标签被剥掉，配对 / 引号里的保留", () => {
+  for (const tag of ["</tool_calls>", "</tool invoke>", "</task_call>", "</task_progress>", "</call_call>"]) {
+    const { text } = extractTextBridgeCalls(`前面 ${tag} 后面`)
+    assert.equal(text, "前面  后面", tag)
+  }
+  // 前文有同名开标签的配对 XML 不剥
+  assert.equal(extractTextBridgeCalls("<tool_calls>hi</tool_calls>").text, "<tool_calls>hi</tool_calls>")
+  // 引号里的字面量不剥
+  assert.equal(extractTextBridgeCalls("`</tool_calls>`").text, "`</tool_calls>`")
+})
+
+test("restoreTextBridgeCompletion：变体开标签的块也能还原成 tool_calls", () => {
+  const json = {
+    choices: [{ message: { content: '<TOOL_CALL>{"name":"Bash","arguments":{"command":"ls"}}</TOOL_CALL>' }, finish_reason: "stop" }],
+  }
+  const out = restoreTextBridgeCompletion(json)
+  assert.equal(out.choices[0].message.tool_calls.length, 1)
+  assert.equal(out.choices[0].message.tool_calls[0].function.name, "Bash")
+})
+
 test("extractTextBridgeCalls：闭合块尾的幻觉闭合标签被吞掉（issue #41）", () => {
   const src = '<tool_call>{"name":"Bash","arguments":{"command":"ls"}}</tool_call>\n\n</result_removed>'
   const { text, calls } = extractTextBridgeCalls(src)
