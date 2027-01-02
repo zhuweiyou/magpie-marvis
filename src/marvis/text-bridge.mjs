@@ -1482,6 +1482,16 @@ function sanitizeLeakedHistoryContent(content, tools) {
   return changed ? out : content
 }
 
+/** 本轮 tools 里声明的工具名集合（未传 / 为空返回空集合） */
+function knownToolNames(tools) {
+  const names = new Set()
+  for (const tool of Array.isArray(tools) ? tools : []) {
+    const fn = toolFunction(tool)
+    if (fn && typeof fn.name === "string" && fn.name.trim() !== "") names.add(fn.name.trim())
+  }
+  return names
+}
+
 /**
  * 工具名白名单（旧 filterKnownToolNames）：模型可能输出客户端从没声明过的工具名
  * （上下文残留 / 拼错 / 幻觉）。交回客户端只会变成不可执行的 tool_call，过滤掉
@@ -1489,14 +1499,81 @@ function sanitizeLeakedHistoryContent(content, tools) {
  */
 function filterKnownToolNames(calls, tools) {
   if (!calls.length) return calls
-  if (!Array.isArray(tools) || tools.length === 0) return calls
-  const names = new Set()
-  for (const tool of tools) {
-    const fn = toolFunction(tool)
-    if (fn && typeof fn.name === "string" && fn.name.trim() !== "") names.add(fn.name.trim())
-  }
+  const names = knownToolNames(tools)
   if (names.size === 0) return calls
   return calls.filter((c) => names.has(c.name))
+}
+
+const LOOSE_PARAM_RE = /<parameter\b([^<>]*)>([\s\S]*?)<\/parameter\s*>/gi
+
+/**
+ * 无外层壳的裸 <parameter> 参数块兜底（issue #54 实拍 2）：
+ * 模型直接吐 `<parameter name="arguments">{...}</parameter> <parameter name="name">Read</parameter>`
+ * （没有 <tool_call> / invoke / DSML 标记，顺序也可能反过来）。
+ * 连续的 parameter 块按一组解析：name 参数作工具名，arguments 等键按 JSON 解析成参数表，
+ * 其余参数按 schema 类型还原。工具名须在本轮 tools 白名单内，避免误伤正文里的普通 XML
+ * 示例；没有 tools 信息时，要求组里带 arguments / args / input / parameters 键才认。
+ */
+function extractLooseParameterCalls(text, calls, tools) {
+  if (!/<parameter\b/i.test(text)) return text
+  const types = schemaTypeMap(tools)
+  const knownNames = knownToolNames(tools)
+  LOOSE_PARAM_RE.lastIndex = 0
+  const groups = []
+  let m
+  let cur = null
+  while ((m = LOOSE_PARAM_RE.exec(text))) {
+    const start = m.index
+    const end = start + m[0].length
+    const part = { attrs: m[1], value: m[2] }
+    if (cur && /^\s*$/.test(text.slice(cur.end, start))) {
+      cur.end = end
+      cur.parts.push(part)
+    } else {
+      cur = { start, end, parts: [part] }
+      groups.push(cur)
+    }
+  }
+  if (groups.length === 0) return text
+
+  let out = ""
+  let last = 0
+  let changed = false
+  for (const g of groups) {
+    const parts = g.parts.map((p) => ({ name: attrValue(p.attrs, "name").trim(), attrs: p.attrs, value: p.value }))
+    const namePart = parts.find((p) => p.name === "name")
+    if (!namePart) continue
+    const name = namePart.value.trim()
+    if (name === "") continue
+    if (knownNames.size > 0) {
+      if (!knownNames.has(name)) continue
+    } else if (!parts.some((p) => p.name !== "name" && ARG_ATTR_KEYS.has(p.name))) {
+      continue
+    }
+    const args = {}
+    for (const p of parts) {
+      if (!p.name || p.name === "name") continue
+      if (ARG_ATTR_KEYS.has(p.name)) {
+        let parsed = null
+        try {
+          parsed = parseJsonLoose(p.value)
+        } catch {
+          parsed = null
+        }
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          Object.assign(args, parsed)
+          continue
+        }
+      }
+      args[p.name] = coerceDsmlValue(p.value, p.attrs, types.get(name)?.get(p.name) || "")
+    }
+    calls.push({ name, arguments: args })
+    out += text.slice(last, g.start)
+    last = g.end
+    changed = true
+  }
+  if (!changed) return text
+  return out + text.slice(last)
 }
 
 /**
@@ -1514,6 +1591,8 @@ export function extractTextBridgeCalls(input, tools = null) {
   text = extractUnclosedToolBlocks(text, calls, tools)
 
   text = extractDsmlInvokes(text, calls, tools)
+
+  text = extractLooseParameterCalls(text, calls, tools)
 
   text = text.replace(DSML_ANY_TAG_RE, "")
 
@@ -1679,6 +1758,31 @@ const DSML_MARK_MAX = 64
 const DSML_INVOKE_OPEN_RE = /\binvoke\s+name\s*=/i
 /** DSML 块闭合：</…｜… invoke> 或 </…｜… calls>（竖线与关键字间允许无空格） */
 const DSML_BLOCK_CLOSE_RE = /<\/[^<>\n]*(?:｜|\|?DSML\|?)[^<>\n]*\s*(?:invoke|calls)\s*>/i
+/** 裸 <parameter> 开标签的未完成前缀（词内前缀 / 还没扫到 '>' 的半截开标签） */
+const PARAM_OPEN_PREFIX_RE = /^<p(?:a(?:r(?:a(?:m(?:e(?:t(?:e(?:r)?)?)?)?)?)?)?)?(?:\s[^<>\n]*)?$/i
+
+/**
+ * 在嗅探窗口里找裸 <parameter name=…> 开标签（issue #54 实拍 2）。
+ * 完整开标签返回 { idx }；还没扫到 '>' 返回 { pending: idx }；不带 name 属性则跳过继续找。
+ */
+function findLooseParamOpen(window) {
+  const re = /<parameter\b/gi
+  let m
+  while ((m = re.exec(window)) !== null) {
+    const idx = m.index
+    const rest = window.slice(idx)
+    const gt = rest.indexOf(">")
+    if (gt < 0) {
+      return rest.length <= 512 && !rest.includes("\n") ? { pending: idx } : null
+    }
+    const open = rest.slice(0, gt + 1)
+    if (/[<\n]/.test(open.slice(1))) continue
+    if (!/\bname\s*=\s*["']/i.test(open)) continue
+    return { idx }
+  }
+  return null
+}
+
 /**
  * 流中途 <tool_call> / DSML 块提取器（状态机，逐段喂数据）。
  *
@@ -1711,6 +1815,7 @@ function createMidTextExtractor(tools) {
   let inside = false // 正在收集块内部（开标记已确认，还没见到闭合标记）
   let dsml = false // inside 时：当前块是 DSML invoke（整段交给 extractTextBridgeCalls）
   let classic = false // inside 时：经典原生格式（«» 载荷），闭标记是 <｜tool▁call▁end｜>
+  let looseParam = false // inside 时：裸 <parameter> 参数块组（issue #54）
   let openTagRaw = TC_OPEN // inside 时：实际匹配到的开标签原文（用于失败回吐保真）
   let openAttrStyle = false // inside 时：block 是否已包含属性式开标签本身
   let block = "" // 块内部攒的内容（DSML / 属性式块含开标记本身）
@@ -1748,6 +1853,7 @@ function createMidTextExtractor(tools) {
     inside = false
     dsml = false
     classic = false
+    looseParam = false
     openTagRaw = TC_OPEN
     openAttrStyle = false
     window = ""
@@ -1771,16 +1877,81 @@ function createMidTextExtractor(tools) {
     inside = false
     dsml = false
     classic = false
+    looseParam = false
     openTagRaw = TC_OPEN
     openAttrStyle = false
     window = ""
     return parsed.text
   }
 
+  /** 扫描 block 开头连续的完整 <parameter ...>…</parameter> 块，返回块数和结束位置 */
+  const scanLooseParamGroup = (text) => {
+    let pos = 0
+    let count = 0
+    for (;;) {
+      const rest = text.slice(pos)
+      const ws = /^\s*/.exec(rest)[0]
+      const p = pos + ws.length
+      if (!/^<parameter\b/i.test(text.slice(p))) break
+      const gt = text.indexOf(">", p)
+      if (gt < 0) break
+      const open = text.slice(p, gt + 1)
+      if (/[<\n]/.test(open.slice(1))) break
+      const close = /<\/parameter\s*>/i.exec(text.slice(gt + 1))
+      if (!close) break
+      pos = gt + 1 + close.index + close[0].length
+      count += 1
+    }
+    return { count, end: pos }
+  }
+
+  /** 组尾之后的内容是否还可能接下一枚 <parameter> 块（继续扣留） */
+  const looksLikeLooseParamContinuation = (rest) => {
+    if (rest.trim() === "") return true
+    const s = rest.replace(/^\s+/, "")
+    if (PARAM_OPEN_PREFIX_RE.test(s)) return true
+    if (/^<parameter\b/i.test(s)) {
+      const gt = s.indexOf(">")
+      if (gt < 0) return s.length <= 512 && !s.includes("\n")
+      if (/[<\n]/.test(s.slice(1, gt))) return false
+      return !/<\/parameter\s*>/i.test(s.slice(gt + 1))
+    }
+    return false
+  }
+
+  /** 裸 parameter 组收尾：解析成 calls；解析不出把原文当正文归还 */
+  const finishLooseParam = (groupText, rest) => {
+    const parsed = extractTextBridgeCalls(groupText, tools)
+    let outText
+    if (parsed.calls.length > 0) {
+      results.push(...parsed.calls)
+      orphanTail = true
+      outText = parsed.text
+    } else {
+      outText = groupText
+    }
+    block = ""
+    inside = false
+    looseParam = false
+    openTagRaw = TC_OPEN
+    openAttrStyle = false
+    window = ""
+    return outText + feed(rest)
+  }
+
+  const continueLooseParam = () => {
+    const { count, end } = scanLooseParamGroup(block)
+    if (count === 0) return ""
+    const rest = block.slice(end)
+    if (looksLikeLooseParamContinuation(rest)) return ""
+    return finishLooseParam(block.slice(0, end), rest)
+  }
+
   const feed = (piece) => {
     // 块内部：全部吞掉，见到闭合标记就解析
     if (inside) {
       block += piece
+      if (looseParam) return continueLooseParam()
       if (classic) {
         const close = block.search(/<｜tool▁call▁end｜>/)
         if (close >= 0) {
@@ -1834,15 +2005,20 @@ function createMidTextExtractor(tools) {
       }
       const toolOpen = findToolCallOpen(window)
       const openTool = toolOpen ? (toolOpen.pending ?? toolOpen.idx) : -1
+      const paramOpen = findLooseParamOpen(window)
+      const openParam = paramOpen ? (paramOpen.pending ?? paramOpen.idx) : -1
       const openDsml = window.search(DSML_MARK_ONE_RE)
       let kind = ""
       let idx = -1
-      if (openTool >= 0 && (openDsml < 0 || openTool <= openDsml)) {
+      if (openTool >= 0 && (openDsml < 0 || openTool <= openDsml) && (openParam < 0 || openTool <= openParam)) {
         kind = "tool"
         idx = openTool
-      } else if (openDsml >= 0) {
+      } else if (openDsml >= 0 && (openParam < 0 || openDsml <= openParam)) {
         kind = "dsml"
         idx = openDsml
+      } else if (openParam >= 0) {
+        kind = "param"
+        idx = openParam
       }
 
       // 窗口里出现完整 <tool_call> 开标签：进入块收集
@@ -1860,6 +2036,7 @@ function createMidTextExtractor(tools) {
         out += prefix
         inside = true
         dsml = false
+        looseParam = false
         openAttrStyle = toolOpen.attrStyle
         openTagRaw = window.slice(idx, idx + toolOpen.openLen)
         // 属性式开标签（<tool_call name="X" …>）：整个开标签收进块，
@@ -1877,6 +2054,27 @@ function createMidTextExtractor(tools) {
         return out
       }
 
+      // 裸 <parameter name="…"> 参数块（issue #54 实拍 2）：没有 tool_call / invoke 外壳
+      if (kind === "param") {
+        if (paramOpen.pending !== undefined) {
+          const prefix = window.slice(0, idx)
+          recordSeenOpenTags(prefix)
+          out += prefix
+          window = window.slice(idx)
+          return out
+        }
+        const prefix = window.slice(0, idx)
+        recordSeenOpenTags(prefix)
+        out += prefix
+        inside = true
+        looseParam = true
+        dsml = false
+        classic = false
+        block = window.slice(idx)
+        window = ""
+        return out + continueLooseParam()
+      }
+
       // 经典原生格式的开 / 闭标记（<｜tool▁call▁begin｜> / <｜tool▁call▁end｜>）
       const openClassic = window.search(/<｜tool▁call▁begin｜>/)
       if (openClassic >= 0) {
@@ -1886,6 +2084,7 @@ function createMidTextExtractor(tools) {
         inside = true
         dsml = false
         classic = true
+        looseParam = false
         block = window.slice(openClassic)
         window = ""
         const close = block.search(/<｜tool▁call▁end｜>/)
@@ -1922,6 +2121,7 @@ function createMidTextExtractor(tools) {
           window = ""
           inside = true
           dsml = true
+          looseParam = false
           block = mark + afterMark
           // 极少数情况：开、闭标记在同一片段内
           const close = block.search(DSML_BLOCK_CLOSE_RE)
@@ -1969,7 +2169,8 @@ function createMidTextExtractor(tools) {
           && (/^<\/?\s*(?:｜[^<>\n]*)?$/.test(tail)
             || /^<\|(?:DSML\|?)?[^<>\n]*$/.test(tail)
             || /^<\/[A-Za-z_-]*(?:\s+[A-Za-z_-]*)?\s*$/.test(tail))
-        if (isToolPrefix || isDsmlPrefix) {
+        const isParamPrefix = tail.length <= 512 && PARAM_OPEN_PREFIX_RE.test(tail)
+        if (isToolPrefix || isDsmlPrefix || isParamPrefix) {
           const prefix = window.slice(0, lt)
           recordSeenOpenTags(prefix)
           out += prefix
@@ -2020,6 +2221,15 @@ function createMidTextExtractor(tools) {
         const parsed = extractTextBridgeCalls(block, tools)
         results.push(...parsed.calls)
         leftover = parsed.text
+      } else if (inside && looseParam) {
+        // 裸 parameter 组没收完：能解析就还原，解析不了原样当正文归还
+        const parsed = extractTextBridgeCalls(block, tools)
+        if (parsed.calls.length > 0) {
+          results.push(...parsed.calls)
+          leftover = parsed.text
+        } else {
+          leftover = block
+        }
       } else if (inside) {
         // <tool_call> 块没收完：可能是孤儿块（<tool_call>{...} 缺闭合标签）——尝试解析
         // 保留实际开标签文本（openTagRaw），解析失败时原样回吐不篡改标签名
@@ -2036,6 +2246,7 @@ function createMidTextExtractor(tools) {
       inside = false
       dsml = false
       classic = false
+      looseParam = false
       openTagRaw = TC_OPEN
       openAttrStyle = false
       block = ""
