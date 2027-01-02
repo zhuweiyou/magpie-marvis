@@ -23,7 +23,6 @@ function escapeRe(s) {
   return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
 }
 
-const TC_BLOCK_RE = new RegExp(escapeRe(TC_OPEN) + "\\s*([\\s\\S]*?)\\s*" + escapeRe(TC_CLOSE), "gi")
 
 function textOf(content) {
   if (typeof content === "string") return content
@@ -205,6 +204,30 @@ function argsOf(value) {
   return {}
 }
 
+const ARG_SHELL_DEPTH = 4
+
+/**
+ * 拆「参数对象被再包一层」的壳（2027-01-02 实拍：模型把整个调用对象塞进了 arguments）：
+ *   · {"name":"Bash","arguments":{...}}   → {...}
+ *   · {"arguments":{...}}                 → {...}
+ * 只有形状明确的壳才拆（键只有 name+arguments，或只有 arguments 单键），其余原样返回。
+ */
+function unwrapArgumentShell(args) {
+  let cur = args
+  for (let depth = 0; depth < ARG_SHELL_DEPTH; depth += 1) {
+    if (!cur || typeof cur !== "object" || Array.isArray(cur)) break
+    const keys = Object.keys(cur)
+    const shell =
+      (keys.length === 2 && typeof cur.name === "string" && "arguments" in cur) ||
+      (keys.length === 1 && keys[0] === "arguments")
+    if (!shell) break
+    const inner = argsOf(cur.arguments)
+    if (!inner) break
+    cur = inner
+  }
+  return cur
+}
+
 function callFromJson(inner) {
   let parsed
   try {
@@ -214,12 +237,41 @@ function callFromJson(inner) {
   }
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null
   if (typeof parsed.name === "string" && parsed.name.trim() !== "") {
-    return { name: parsed.name.trim(), arguments: argsOf(parsed.arguments ?? parsed.parameters) }
+    return { name: parsed.name.trim(), arguments: unwrapArgumentShell(argsOf(parsed.arguments ?? parsed.parameters)) }
   }
   if (parsed.function && typeof parsed.function === "object" && typeof parsed.function.name === "string") {
-    return { name: parsed.function.name.trim(), arguments: argsOf(parsed.function.arguments) }
+    return { name: parsed.function.name.trim(), arguments: unwrapArgumentShell(argsOf(parsed.function.arguments)) }
   }
   return null
+}
+
+/**
+ * 抽取闭合的 <tool_call>...</tool_call> 块。
+ * 正文里可能先出现 <tool_call> 字样（2027-01-02 实拍：引用提交标题「未闭合 <tool_call> 块…」），
+ * 不能用惰性正则一把匹配——第一次匹配会把后面真正的块一起吞掉。这里逐个开标签尝试：
+ * inner 不是合法调用就跳过这个开标签，从它后面继续找下一个。
+ */
+function extractClosedToolBlocks(text, calls) {
+  let out = ""
+  let pos = 0
+  for (;;) {
+    const open = text.indexOf(TC_OPEN, pos)
+    if (open < 0) break
+    const close = text.indexOf(TC_CLOSE, open + TC_OPEN.length)
+    if (close < 0) break
+    const inner = text.slice(open + TC_OPEN.length, close)
+    const call = callFromJson(inner)
+    if (!call) {
+      out += text.slice(pos, open + TC_OPEN.length)
+      pos = open + TC_OPEN.length
+      continue
+    }
+    out += text.slice(pos, open)
+    calls.push(call)
+    pos = close + TC_CLOSE.length
+  }
+  out += text.slice(pos)
+  return out
 }
 
 const DSML_VBAR = "[|｜]{1,2}"
@@ -241,6 +293,122 @@ const DSML_PARAM_RE = new RegExp(
 const DSML_ANY_TAG_RE = new RegExp("</?[^<>]*?" + DSML_VBAR + "\\s*DSML\\s*" + DSML_VBAR + "[^>]*>", "gi")
 
 /**
+ * 补全被截断的 JSON 对象：模型写到 arguments 对象闭合就断了（最外层 `}` 缺失、
+ * 字符串没收尾、也没有 </tool_call>）。逐字符扫出未闭合的字符串与括号栈：
+ * 字符串没收尾补 `"`，括号栈按逆序补 `}` / `]`。只在尾部追加，不改动已有内容。
+ */
+function completeTruncatedJson(src) {
+  const stack = []
+  let inStr = false
+  let esc = false
+  for (let i = 0; i < src.length; i += 1) {
+    const ch = src[i]
+    if (inStr) {
+      if (esc) {
+        esc = false
+        continue
+      }
+      if (ch === "\\") {
+        esc = true
+        continue
+      }
+      if (ch === '"') inStr = false
+      continue
+    }
+    if (ch === '"') inStr = true
+    else if (ch === "{" || ch === "[") stack.push(ch)
+    else if (ch === "}" || ch === "]") stack.pop()
+  }
+  let out = src
+  if (inStr) {
+    // 结尾悬空的反斜杠：补成字面反斜杠，否则会把补的引号转义掉
+    if (esc) out += "\\"
+    out += '"'
+  }
+  for (let i = stack.length - 1; i >= 0; i -= 1) out += stack[i] === "{" ? "}" : "]"
+  return out
+}
+
+/** 从 text[start] === "{" 起做括号配对，返回对象闭合位置（不含）或 -1（截断） */
+function scanJsonObjectEnd(text, start) {
+  let depth = 0
+  let inStr = false
+  let esc = false
+  for (let i = start; i < text.length; i += 1) {
+    const ch = text[i]
+    if (inStr) {
+      if (esc) {
+        esc = false
+        continue
+      }
+      if (ch === "\\") {
+        esc = true
+        continue
+      }
+      if (ch === '"') inStr = false
+      continue
+    }
+    if (ch === '"') inStr = true
+    else if (ch === "{") depth += 1
+    else if (ch === "}") {
+      depth -= 1
+      if (depth === 0) return i + 1
+    }
+  }
+  return -1
+}
+
+/**
+ * 未闭合的 <tool_call> 块：模型以 <tool_call>{"name":… 开头，却没用 </tool_call> 收尾
+ * （2027-01-02 实拍：写到 arguments 闭合就断了，缺最外层 `}`、无闭合标签）。
+ * 能解析成调用就还原，否则原样保留当正文。闭合块（有 </tool_call>）不归这里管。
+ */
+function extractUnclosedToolBlocks(text, calls) {
+  let out = ""
+  let last = 0
+  let idx = text.indexOf(TC_OPEN)
+  while (idx >= 0) {
+    const after = idx + TC_OPEN.length
+    const nextClose = text.indexOf(TC_CLOSE, after)
+    const nextOpen = text.indexOf(TC_OPEN, after)
+    if (nextClose >= 0 && (nextOpen < 0 || nextClose < nextOpen)) {
+      // 闭合块：extractClosedToolBlocks 已处理（解析失败的原样保留）
+      idx = nextOpen
+      continue
+    }
+    let p = after
+    while (p < text.length && /\s/.test(text[p])) p += 1
+    const fence = /^```(?:json)?\s*/i.exec(text.slice(p, p + 16))
+    if (fence) {
+      p += fence[0].length
+      while (p < text.length && /\s/.test(text[p])) p += 1
+    }
+    if (text[p] !== "{") {
+      idx = nextOpen
+      continue
+    }
+    const end = scanJsonObjectEnd(text, p)
+    const truncated = end < 0
+    const candidate = truncated ? text.slice(p) : text.slice(p, end)
+    let call = callFromJson(candidate)
+    if (!call && truncated) {
+      // 截断块尾部可能粘着 DSML 标签：先剥掉再补全括号
+      call = callFromJson(completeTruncatedJson(candidate.replace(DSML_ANY_TAG_RE, "")))
+    }
+    if (!call) {
+      idx = nextOpen
+      continue
+    }
+    out += text.slice(last, idx)
+    calls.push(call)
+    last = truncated ? text.length : end
+    idx = text.indexOf(TC_OPEN, last)
+  }
+  if (last === 0) return text
+  return out + text.slice(last)
+}
+
+/**
  * Pull tool-call blocks and DSML invoke blocks out of a text reply.
  * @returns {{ text: string, calls: { name: string, arguments: Record<string, unknown> }[] }}
  */
@@ -248,12 +416,9 @@ export function extractTextBridgeCalls(input) {
   let text = String(input ?? "")
   const calls = []
 
-  text = text.replace(TC_BLOCK_RE, (whole, inner) => {
-    const call = callFromJson(inner)
-    if (!call) return whole
-    calls.push(call)
-    return ""
-  })
+  text = extractClosedToolBlocks(text, calls)
+
+  text = extractUnclosedToolBlocks(text, calls)
 
   text = text.replace(DSML_INVOKE_RE, (whole, attrs, body) => {
     const name = attrValue(attrs, "name").trim()

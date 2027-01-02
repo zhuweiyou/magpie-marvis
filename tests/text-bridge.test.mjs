@@ -137,6 +137,121 @@ test("extractTextBridgeCalls：<tool_call> 块被抽出，正文剥净", () => {
   assert.deepEqual(calls[0], { name: "read", arguments: { path: "/tmp/a.txt" } })
 })
 
+test("extractTextBridgeCalls：正文先出现 <tool_call> 字样（引用提交标题）时，后面的真块仍能还原", () => {
+  const src =
+    "找到了：提交标题是 `fix: 未闭合 <tool_call> 块也能还原成 tool_calls`。先看它改了什么：\n" +
+    '<tool_call>{"name":"Bash","arguments":{"command":"git show abc123 --stat","description":"查看改动"}}</tool_call>'
+  const { text, calls } = extractTextBridgeCalls(src)
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].name, "Bash")
+  assert.deepEqual(calls[0].arguments, { command: "git show abc123 --stat", description: "查看改动" })
+  assert.match(text, /未闭合 <tool_call> 块也能还原成 tool_calls/)
+  assert.ok(!text.includes('"name":"Bash"'))
+})
+
+test("extractTextBridgeCalls：arguments 是 {name, arguments} 外壳时拆开（2027-01-02 实拍）", () => {
+  const src =
+    '<tool_call>{"name":"Bash","arguments":{"arguments":{"command":"gh pr view 44 --json body","description":"读取 PR 正文"},"name":"Bash"}}</tool_call>'
+  const { text, calls } = extractTextBridgeCalls(src)
+  assert.equal(text, "")
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].name, "Bash")
+  assert.deepEqual(calls[0].arguments, { command: "gh pr view 44 --json body", description: "读取 PR 正文" })
+})
+
+test("extractTextBridgeCalls：单键 arguments 套娃也拆开", () => {
+  const src = '<tool_call>{"name":"read","arguments":{"arguments":{"path":"/tmp/a.txt"}}}</tool_call>'
+  const { text, calls } = extractTextBridgeCalls(src)
+  assert.equal(text, "")
+  assert.equal(calls.length, 1)
+  assert.deepEqual(calls[0], { name: "read", arguments: { path: "/tmp/a.txt" } })
+})
+
+test("extractTextBridgeCalls：arguments 是字符串套娃（JSON 字符串里再包 arguments）也拆开", () => {
+  const src = '<tool_call>{"name":"Bash","arguments":"{\\"arguments\\":{\\"command\\":\\"ls\\"}}"}</tool_call>'
+  const { text, calls } = extractTextBridgeCalls(src)
+  assert.equal(text, "")
+  assert.equal(calls.length, 1)
+  assert.deepEqual(calls[0], { name: "Bash", arguments: { command: "ls" } })
+})
+
+test("extractTextBridgeCalls：未闭合 <tool_call>（缺最外层 }，无闭合标签，2027-01-02 实拍）也能还原", () => {
+  const src =
+    '<tool_call>{"name":"Bash","arguments":{"command":"gh pr checks 44 --watch --interval 10","description":"等待 PR 44 的 CI 检查完成","timeout":600000}'
+  const { text, calls } = extractTextBridgeCalls(src)
+  assert.equal(text, "")
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].name, "Bash")
+  assert.deepEqual(calls[0].arguments, {
+    command: "gh pr checks 44 --watch --interval 10",
+    description: "等待 PR 44 的 CI 检查完成",
+    timeout: 600000,
+  })
+})
+
+test("extractTextBridgeCalls：JSON 完整但缺 </tool_call> 也能还原", () => {
+  const src = '<tool_call>{"name":"read","arguments":{"path":"/tmp/a.txt"}}'
+  const { text, calls } = extractTextBridgeCalls(src)
+  assert.equal(text, "")
+  assert.equal(calls.length, 1)
+  assert.deepEqual(calls[0], { name: "read", arguments: { path: "/tmp/a.txt" } })
+})
+
+test("extractTextBridgeCalls：未闭合块后面还有正文时正文保留", () => {
+  const src = '<tool_call>{"name":"read","arguments":{"path":"/tmp/a.txt"}}\n后面的话'
+  const { text, calls } = extractTextBridgeCalls(src)
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].name, "read")
+  assert.equal(text, "后面的话")
+})
+
+test("extractTextBridgeCalls：不是 JSON 的 <tool_call> 文本原样保留", () => {
+  const src = "<tool_call>这里不是 JSON，只是提到了标签"
+  const { text, calls } = extractTextBridgeCalls(src)
+  assert.equal(calls.length, 0)
+  assert.equal(text, src)
+})
+
+test("restoreTextBridgeResponse：流式 SSE 里未闭合 <tool_call> 块也能还原成 tool_calls 帧", async () => {
+  const chunk = (delta, finish = null) =>
+    JSON.stringify({
+      id: "x",
+      object: "chat.completion.chunk",
+      model: "m",
+      choices: [{ index: 0, delta, finish_reason: finish }],
+    })
+  const full =
+    '<tool_call>{"name":"Bash","arguments":{"command":"gh pr checks 44 --watch --interval 10","description":"等待 PR 44 的 CI 检查完成","timeout":600000}'
+  let src = ""
+  for (let i = 0; i < full.length; i += 8) src += `data: ${chunk({ content: full.slice(i, i + 8) })}\n\n`
+  src += `data: ${chunk({}, "stop")}\n\ndata: [DONE]\n\n`
+  const res = new Response(src, { status: 200, headers: { "content-type": "text/event-stream" } })
+  const out = await restoreTextBridgeResponse(res, { wantsStream: true })
+  const text = await out.text()
+  let finish = null
+  const callsFound = []
+  let content = ""
+  for (const line of text.split("\n")) {
+    if (!line.startsWith("data:")) continue
+    const p = line.slice(5).trim()
+    if (!p || p === "[DONE]") continue
+    const d = JSON.parse(p)
+    const ch = d.choices?.[0]
+    if (ch?.finish_reason) finish = ch.finish_reason
+    if (typeof ch?.delta?.content === "string") content += ch.delta.content
+    for (const tc of ch?.delta?.tool_calls ?? []) callsFound.push(tc)
+  }
+  assert.equal(finish, "tool_calls")
+  assert.equal(callsFound.length, 1)
+  assert.equal(callsFound[0].function.name, "Bash")
+  assert.deepEqual(JSON.parse(callsFound[0].function.arguments), {
+    command: "gh pr checks 44 --watch --interval 10",
+    description: "等待 PR 44 的 CI 检查完成",
+    timeout: 600000,
+  })
+  assert.equal(content, "")
+})
+
 test("extractTextBridgeCalls：DSML invoke 块还原成 calls", () => {
   const src =
     '<|DSML| invoke name="read">\n<|DSML| parameter name="path" string="true">/tmp/a.txt</|DSML| parameter>\n</|DSML| invoke>'
@@ -170,6 +285,33 @@ test("restoreTextBridgeCompletion：<tool_call> 文本还原成标准 tool_calls
   assert.equal(msg.tool_calls.length, 1)
   assert.equal(msg.tool_calls[0].function.name, "read")
   assert.deepEqual(JSON.parse(msg.tool_calls[0].function.arguments), { path: "/tmp/a.txt" })
+})
+
+test("restoreTextBridgeCompletion：arguments 是 {name, arguments} 外壳时还原成正确参数（2027-01-02 实拍）", () => {
+  const json = {
+    id: "chatcmpl-x",
+    object: "chat.completion",
+    choices: [
+      {
+        index: 0,
+        finish_reason: "stop",
+        message: {
+          role: "assistant",
+          content:
+            '<tool_call>{"name":"Bash","arguments":{"arguments":{"command":"gh pr view 44 --json body","description":"读取 PR 正文"},"name":"Bash"}}</tool_call>',
+        },
+      },
+    ],
+  }
+  const out = restoreTextBridgeCompletion(json)
+  assert.equal(out.choices[0].finish_reason, "tool_calls")
+  const msg = out.choices[0].message
+  assert.equal(msg.tool_calls.length, 1)
+  assert.equal(msg.tool_calls[0].function.name, "Bash")
+  assert.deepEqual(JSON.parse(msg.tool_calls[0].function.arguments), {
+    command: "gh pr view 44 --json body",
+    description: "读取 PR 正文",
+  })
 })
 
 test("restoreTextBridgeCompletion：普通文本不改写（返回同一对象）", () => {
@@ -214,6 +356,47 @@ test("restoreTextBridgeResponse：流式 SSE 把 <tool_call> 正文还原成 too
   assert.equal(callsFound[0].function.name, "read")
   assert.deepEqual(JSON.parse(callsFound[0].function.arguments), { path: "/tmp/a.txt" })
   assert.ok(!content.includes("<tool_call>"))
+})
+
+test("restoreTextBridgeResponse：流式 SSE 里正文含 <tool_call> 字样 + 真块时仍能还原成 tool_calls 帧", async () => {
+  const chunk = (delta, finish = null) =>
+    JSON.stringify({
+      id: "x",
+      object: "chat.completion.chunk",
+      model: "m",
+      choices: [{ index: 0, delta, finish_reason: finish }],
+    })
+  const full =
+    "找到了：提交标题 `fix: 未闭合 <tool_call> 块也能还原成 tool_calls`。\n" +
+    '<tool_call>{"name":"Bash","arguments":{"command":"git show abc123 --stat","description":"查看改动"}}</tool_call>'
+  let src = ""
+  for (let i = 0; i < full.length; i += 8) src += `data: ${chunk({ content: full.slice(i, i + 8) })}\n\n`
+  src += `data: ${chunk({}, "stop")}\n\ndata: [DONE]\n\n`
+  const res = new Response(src, { status: 200, headers: { "content-type": "text/event-stream" } })
+  const out = await restoreTextBridgeResponse(res, { wantsStream: true })
+  const text = await out.text()
+  let finish = null
+  const callsFound = []
+  let content = ""
+  for (const line of text.split("\n")) {
+    if (!line.startsWith("data:")) continue
+    const p = line.slice(5).trim()
+    if (!p || p === "[DONE]") continue
+    const d = JSON.parse(p)
+    const ch = d.choices?.[0]
+    if (ch?.finish_reason) finish = ch.finish_reason
+    if (typeof ch?.delta?.content === "string") content += ch.delta.content
+    for (const tc of ch?.delta?.tool_calls ?? []) callsFound.push(tc)
+  }
+  assert.equal(finish, "tool_calls")
+  assert.equal(callsFound.length, 1)
+  assert.equal(callsFound[0].function.name, "Bash")
+  assert.deepEqual(JSON.parse(callsFound[0].function.arguments), {
+    command: "git show abc123 --stat",
+    description: "查看改动",
+  })
+  assert.ok(content.includes("<tool_call> 块也能还原成 tool_calls"))
+  assert.ok(!content.includes('"name":"Bash"'))
 })
 
 // ---------------------------------------------------------------------------
