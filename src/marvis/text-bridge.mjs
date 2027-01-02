@@ -236,7 +236,33 @@ function unwrapArgumentShell(args) {
   return cur
 }
 
-function callFromJson(inner) {
+/**
+ * 无 name 块的工具名推断（2027-01-02 实拍：模型输出 <tool_call>{"command":"…","description":"…"}
+ * 直接是参数对象，没有 {"name":…,"arguments":…} 外壳）。
+ * 按本轮 tools 的 schema 找唯一匹配：参数键都落在该工具的 properties 里、且必填项都给齐。
+ * 唯一匹配才还原；多个 / 没有匹配就放弃（返回 null，原样当正文）。
+ */
+function inferToolName(args, tools) {
+  if (!Array.isArray(tools) || tools.length === 0) return null
+  if (!args || typeof args !== "object" || Array.isArray(args)) return null
+  const keys = Object.keys(args)
+  if (keys.length === 0) return null
+  const matches = []
+  for (const tool of tools) {
+    const fn = tool && typeof tool === "object" && tool.function && typeof tool.function === "object" ? tool.function : tool
+    const name = typeof fn?.name === "string" ? fn.name.trim() : ""
+    if (!name) continue
+    const params = fn.parameters ?? fn.input_schema ?? {}
+    const props = params && typeof params.properties === "object" && params.properties ? params.properties : {}
+    const required = Array.isArray(params?.required) ? params.required : []
+    if (!keys.every((k) => k in props)) continue
+    if (!required.every((r) => r in args)) continue
+    matches.push(name)
+  }
+  return matches.length === 1 ? matches[0] : null
+}
+
+function callFromJson(inner, tools) {
   let parsed
   try {
     parsed = JSON.parse(String(inner).trim())
@@ -250,6 +276,10 @@ function callFromJson(inner) {
   if (parsed.function && typeof parsed.function === "object" && typeof parsed.function.name === "string") {
     return { name: parsed.function.name.trim(), arguments: unwrapArgumentShell(argsOf(parsed.function.arguments)) }
   }
+  // 无 name：模型直接把参数对象当块内容——按本轮 tools 的 schema 唯一匹配推断工具名
+  const args = unwrapArgumentShell(argsOf(parsed))
+  const name = inferToolName(args, tools)
+  if (name) return { name, arguments: args }
   return null
 }
 
@@ -299,7 +329,7 @@ function stripOrphanCloseTags(text) {
  * 不能用惰性正则一把匹配——第一次匹配会把后面真正的块一起吞掉。这里逐个开标签尝试：
  * inner 不是合法调用就跳过这个开标签，从它后面继续找下一个。
  */
-function extractClosedToolBlocks(text, calls) {
+function extractClosedToolBlocks(text, calls, tools) {
   let out = ""
   let pos = 0
   for (;;) {
@@ -308,7 +338,7 @@ function extractClosedToolBlocks(text, calls) {
     const close = text.indexOf(TC_CLOSE, open + TC_OPEN.length)
     if (close < 0) break
     const inner = text.slice(open + TC_OPEN.length, close)
-    const call = callFromJson(inner)
+    const call = callFromJson(inner, tools)
     if (!call || afterQuote(text, open)) {
       out += text.slice(pos, open + TC_OPEN.length)
       pos = open + TC_OPEN.length
@@ -411,7 +441,7 @@ function scanJsonObjectEnd(text, start) {
  * （2027-01-02 实拍：写到 arguments 闭合就断了，缺最外层 `}`、无闭合标签）。
  * 能解析成调用就还原，否则原样保留当正文。闭合块（有 </tool_call>）不归这里管。
  */
-function extractUnclosedToolBlocks(text, calls) {
+function extractUnclosedToolBlocks(text, calls, tools) {
   let out = ""
   let last = 0
   let idx = text.indexOf(TC_OPEN)
@@ -438,10 +468,10 @@ function extractUnclosedToolBlocks(text, calls) {
     const end = scanJsonObjectEnd(text, p)
     const truncated = end < 0
     const candidate = truncated ? text.slice(p) : text.slice(p, end)
-    let call = callFromJson(candidate)
+    let call = callFromJson(candidate, tools)
     if (!call && truncated) {
       // 截断块尾部可能粘着 DSML 标签：先剥掉再补全括号
-      call = callFromJson(completeTruncatedJson(candidate.replace(DSML_ANY_TAG_RE, "")))
+      call = callFromJson(completeTruncatedJson(candidate.replace(DSML_ANY_TAG_RE, "")), tools)
     }
     if (!call || afterQuote(text, idx)) {
       idx = nextOpen
@@ -460,13 +490,13 @@ function extractUnclosedToolBlocks(text, calls) {
  * Pull tool-call blocks and DSML invoke blocks out of a text reply.
  * @returns {{ text: string, calls: { name: string, arguments: Record<string, unknown> }[] }}
  */
-export function extractTextBridgeCalls(input) {
+export function extractTextBridgeCalls(input, tools = null) {
   let text = String(input ?? "")
   const calls = []
 
-  text = extractClosedToolBlocks(text, calls)
+  text = extractClosedToolBlocks(text, calls, tools)
 
-  text = extractUnclosedToolBlocks(text, calls)
+  text = extractUnclosedToolBlocks(text, calls, tools)
 
   text = text.replace(DSML_INVOKE_RE, (whole, attrs, body) => {
     const name = attrValue(attrs, "name").trim()
@@ -518,7 +548,7 @@ function hasBridgeMarkers(text) {
 }
 
 /** Non-stream completion: rewrite content into text + tool_calls when bridge blocks are found. */
-export function restoreTextBridgeCompletion(json) {
+export function restoreTextBridgeCompletion(json, tools = null) {
   if (!json || typeof json !== "object" || !Array.isArray(json.choices)) return json
   let changed = false
   const choices = json.choices.map((choice) => {
@@ -526,7 +556,7 @@ export function restoreTextBridgeCompletion(json) {
     if (!message || typeof message !== "object") return choice
     if (typeof message.content !== "string") return choice
     if (!hasBridgeMarkers(message.content)) return choice
-    const { text, calls } = extractTextBridgeCalls(message.content)
+    const { text, calls } = extractTextBridgeCalls(message.content, tools)
     if (calls.length === 0) return choice
     changed = true
     const toolCalls = openAiToolCalls(calls).map(({ index: _i, ...rest }) => rest)
@@ -540,7 +570,7 @@ export function restoreTextBridgeCompletion(json) {
   return { ...json, choices }
 }
 
-export function restoreTextBridgeSseStream(body) {
+export function restoreTextBridgeSseStream(body, tools = null) {
   const decoder = new TextDecoder()
   const encoder = new TextEncoder()
   let buffer = ""
@@ -550,7 +580,7 @@ export function restoreTextBridgeSseStream(body) {
     const st = state.get(choiceIndex)
     if (!st) return []
     state.delete(choiceIndex)
-    const { text, calls } = extractTextBridgeCalls(st.content)
+    const { text, calls } = extractTextBridgeCalls(st.content, tools)
     const frames = []
     if (calls.length > 0) {
       const toolCalls = openAiToolCalls(calls)
@@ -664,7 +694,7 @@ export function restoreTextBridgeSseStream(body) {
   )
 }
 
-export async function restoreTextBridgeResponse(res, { wantsStream = false } = {}) {
+export async function restoreTextBridgeResponse(res, { wantsStream = false, tools = null } = {}) {
   if (!res || !res.body) return res
   const contentType = res.headers.get("content-type") ?? ""
   const looksSse =
@@ -677,7 +707,7 @@ export async function restoreTextBridgeResponse(res, { wantsStream = false } = {
     if (!/event-stream/i.test(headers.get("content-type") ?? "")) {
       headers.set("content-type", "text/event-stream; charset=utf-8")
     }
-    return new Response(restoreTextBridgeSseStream(res.body), {
+    return new Response(restoreTextBridgeSseStream(res.body, tools), {
       status: res.status,
       statusText: res.statusText,
       headers,
@@ -696,7 +726,7 @@ export async function restoreTextBridgeResponse(res, { wantsStream = false } = {
   } catch {
     return res
   }
-  const restored = restoreTextBridgeCompletion(json)
+  const restored = restoreTextBridgeCompletion(json, tools)
   if (restored === json) return res
   const headers = new Headers(res.headers)
   headers.delete("content-length")
