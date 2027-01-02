@@ -202,7 +202,7 @@ function argsOf(value) {
   if (value && typeof value === "object" && !Array.isArray(value)) return value
   if (typeof value === "string" && value.trim() !== "") {
     try {
-      const parsed = JSON.parse(value)
+      const parsed = parseJsonLoose(value)
       if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) return parsed
     } catch {
       /* fall through to raw */
@@ -262,10 +262,77 @@ function inferToolName(args, tools) {
   return matches.length === 1 ? matches[0] : null
 }
 
+// JSON 合法转义字符（\u 单独处理：后面还得跟 4 位 hex）
+const JSON_SIMPLE_ESCAPES = new Set(['"', "\\", "/", "b", "f", "n", "r", "t"])
+
+/**
+ * 修 JSON 字符串里的非法反斜杠转义（issue #50）：模型常把正则（\s、\d、\w）或
+ * Windows 路径（E:\docs）原样写进 JSON 字符串，JSON.parse 遇到就整块失败、调用
+ * 被静默丢成正文。把非法转义的反斜杠补成两个（\s → 解析出字面 \s），只动字符串内部。
+ */
+function repairJsonEscapes(src) {
+  let out = ""
+  let inStr = false
+  for (let i = 0; i < src.length; i += 1) {
+    const ch = src[i]
+    if (!inStr) {
+      if (ch === '"') inStr = true
+      out += ch
+      continue
+    }
+    if (ch === '"') {
+      inStr = false
+      out += ch
+      continue
+    }
+    if (ch !== "\\") {
+      out += ch
+      continue
+    }
+    const next = src[i + 1]
+    if (next !== undefined && JSON_SIMPLE_ESCAPES.has(next)) {
+      out += ch + next
+      i += 1
+      continue
+    }
+    if (next === "u" && /^[0-9a-fA-F]{4}$/.test(src.slice(i + 2, i + 6))) {
+      out += src.slice(i, i + 6)
+      i += 5
+      continue
+    }
+    out += "\\\\"
+  }
+  return out
+}
+
+function debugLog(message) {
+  if (String(process.env.MARVIS_TEXT_BRIDGE_DEBUG ?? "").trim() === "1") {
+    console.warn(`[marvis-text-bridge] ${message}`)
+  }
+}
+
+/**
+ * 宽松 JSON.parse：先按原样解析；失败再修非法反斜杠转义重试一次（issue #50）。
+ * 仍然失败时按 MARVIS_TEXT_BRIDGE_DEBUG=1 记一行（块长 + 两次报错位置），并抛出错误。
+ */
+function parseJsonLoose(src) {
+  const s = String(src).trim()
+  try {
+    return JSON.parse(s)
+  } catch (first) {
+    try {
+      return JSON.parse(repairJsonEscapes(s))
+    } catch (err) {
+      debugLog(`JSON 解析失败，块按正文保留（length=${s.length}）：原样 ${first.message}；修转义后 ${err.message}`)
+      throw err
+    }
+  }
+}
+
 function callFromJson(inner, tools) {
   let parsed
   try {
-    parsed = JSON.parse(String(inner).trim())
+    parsed = parseJsonLoose(inner)
   } catch {
     return null
   }
@@ -365,13 +432,13 @@ function extractAttributeToolBlocks(text, calls, tools) {
     const candidate = truncated ? text.slice(p) : text.slice(p, end)
     let args = null
     try {
-      args = JSON.parse(candidate)
+      args = parseJsonLoose(candidate)
     } catch {
       /* fall through */
     }
     if ((!args || typeof args !== "object" || Array.isArray(args)) && truncated) {
       try {
-        args = JSON.parse(completeTruncatedJson(candidate.replace(DSML_ANY_TAG_RE, "")))
+        args = parseJsonLoose(completeTruncatedJson(candidate.replace(DSML_ANY_TAG_RE, "")))
       } catch {
         /* ignore */
       }

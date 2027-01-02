@@ -473,6 +473,78 @@ test("prepareTextBridgeRequest：历史 assistant content 里的 </tool_call> �
   assert.equal(out.messages[3].content, "继续 </tool_call>")
 })
 
+// ---------------------------------------------------------------------------
+// 非法反斜杠转义（issue #50）
+// ---------------------------------------------------------------------------
+
+test("extractTextBridgeCalls：JSON 字符串里的非法反斜杠转义被修复（issue #50 最小复现）", () => {
+  const src = String.raw`<tool_call>{"name":"pwsh","arguments":{"command":"cd E:\docs"}}</tool_call>`
+  const { text, calls } = extractTextBridgeCalls(src, [TOOL_BASH])
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].name, "pwsh")
+  assert.deepEqual(calls[0].arguments, { command: String.raw`cd E:\docs` })
+  assert.equal(text, "")
+})
+
+test("extractTextBridgeCalls：未闭合块里的正则 \\s 与路径非法转义被修复（issue #50 实拍 A）", () => {
+  const src = String.raw`<tool_call>{
+  "name": "pwsh",
+  "arguments": {
+    "command": "cd 'E:\docs\_tmp'\nnode -e \"if(/<tool_call\s+name=|tool_call name=\"/.test(b.text)){}\"",
+    "description": "x"
+  }
+}`
+  const { text, calls } = extractTextBridgeCalls(src, [TOOL_BASH])
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].name, "pwsh")
+  const cmd = calls[0].arguments.command
+  assert.ok(cmd.includes(String.raw`E:\docs\_tmp`))
+  assert.ok(cmd.includes(String.raw`\s+name=`))
+  assert.ok(cmd.includes('\nnode -e "'))
+  assert.equal(text, "")
+})
+
+test("extractTextBridgeCalls：属性式块里的非法转义也能还原", () => {
+  const src = String.raw`<tool_call name="Bash">{"command":"grep -P \d+ x"}</tool_call>`
+  const { text, calls } = extractTextBridgeCalls(src)
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].name, "Bash")
+  assert.deepEqual(calls[0].arguments, { command: String.raw`grep -P \d+ x` })
+  assert.equal(text, "")
+})
+
+test("extractTextBridgeCalls：无 name 块含非法转义时按 schema 推断仍能还原", () => {
+  const src = String.raw`<tool_call>{"command":"grep -P \s+ x","description":"y"}</tool_call>`
+  const { text, calls } = extractTextBridgeCalls(src, [TOOL_BASH, TOOL_READ])
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].name, "Bash")
+  assert.deepEqual(calls[0].arguments, { command: String.raw`grep -P \s+ x`, description: "y" })
+  assert.equal(text, "")
+})
+
+test("extractTextBridgeCalls：修非法转义时不破坏合法转义（\\uXXXX / \\n / \\\"）", () => {
+  const src = String.raw`<tool_call>{"name":"Bash","arguments":{"command":"echo \u4e2d\n\"x\" \s"}}</tool_call>`
+  const { text, calls } = extractTextBridgeCalls(src)
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].arguments.command, 'echo 中\n"x" \\s')
+  assert.equal(text, "")
+})
+
+test("extractTextBridgeCalls：arguments 是字符串且含非法转义也能解析", () => {
+  const src = String.raw`<tool_call>{"name":"Bash","arguments":"{\"command\":\"grep -P \s+ x\"}"}</tool_call>`
+  const { text, calls } = extractTextBridgeCalls(src)
+  assert.equal(calls.length, 1)
+  assert.deepEqual(calls[0].arguments, { command: String.raw`grep -P \s+ x` })
+  assert.equal(text, "")
+})
+
+test("extractTextBridgeCalls：修不了的非 JSON 块仍原样保留", () => {
+  const src = '<tool_call>{"name":"Bash" "arguments":{"command":"ls"}}</tool_call>'
+  const { text, calls } = extractTextBridgeCalls(src)
+  assert.equal(calls.length, 0)
+  assert.equal(text, '<tool_call>{"name":"Bash" "arguments":{"command":"ls"}}')
+})
+
 test("extractTextBridgeCalls：闭合块尾的幻觉闭合标签被吞掉（issue #41）", () => {
   const src = '<tool_call>{"name":"Bash","arguments":{"command":"ls"}}</tool_call>\n\n</result_removed>'
   const { text, calls } = extractTextBridgeCalls(src)
