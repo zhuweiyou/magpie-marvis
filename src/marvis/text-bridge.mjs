@@ -577,6 +577,47 @@ function escapeStrayQuotes(src) {
 }
 
 /**
+ * 对象键后漏写冒号（issue #54 实拍：`"arguments"{"command":…}`）。
+ * 字符串外处于键位（前一个非空白字符是 `{` 或 `,`）、且字符串后紧跟 `{` / `[` 时
+ * 补一个 `:`。合法 JSON 里字符串后不会直接跟容器开括号，所以正常输入不受影响。
+ */
+function insertMissingKeyColons(src) {
+  let out = ""
+  let lastSig = ""
+  let i = 0
+  while (i < src.length) {
+    const ch = src[i]
+    if (ch === '"') {
+      let j = i + 1
+      let esc = false
+      while (j < src.length) {
+        const c = src[j]
+        if (esc) esc = false
+        else if (c === "\\") esc = true
+        else if (c === '"') break
+        j += 1
+      }
+      if (j >= src.length) {
+        out += src.slice(i)
+        break
+      }
+      let k = j + 1
+      while (k < src.length && /\s/.test(src[k])) k += 1
+      const next = src[k]
+      out += src.slice(i, j + 1)
+      if ((lastSig === "{" || lastSig === ",") && (next === "{" || next === "[")) out += ":"
+      lastSig = '"'
+      i = j + 1
+      continue
+    }
+    out += ch
+    if (!/\s/.test(ch)) lastSig = ch
+    i += 1
+  }
+  return out
+}
+
+/**
  * 逐字符归一 JSON 文本（不判合法性，调用方自行 JSON.parse）：
  *   · 字符串内非法转义保真：`\s`、`\d`、`E:\docs` 的反斜杠双写；`\u` 后不是 4 位
  *     十六进制也算非法转义；反引号 `\`` 沿用旧口径丢反斜杠
@@ -721,12 +762,13 @@ function parseJsonLoose(src) {
   try {
     return JSON.parse(raw)
   } catch (first) {
-    const norm = normalizeJsonText(raw)
+    const fixedRaw = insertMissingKeyColons(raw)
+    const norm = normalizeJsonText(fixedRaw)
     try {
       return JSON.parse(norm)
     } catch {
       let escapedNorm
-      const getEscapedNorm = () => (escapedNorm ??= normalizeJsonText(escapeStrayQuotes(raw)))
+      const getEscapedNorm = () => (escapedNorm ??= normalizeJsonText(escapeStrayQuotes(fixedRaw)))
       const repairs = [
         () => stripTrailingCommas(norm),
         () => completeTruncatedJson(norm),

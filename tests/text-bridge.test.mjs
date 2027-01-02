@@ -563,6 +563,40 @@ test("extractTextBridgeCalls：修不了的非 JSON 块仍原样保留", () => {
 })
 
 // ---------------------------------------------------------------------------
+// 对象键后漏冒号（issue #54）
+// ---------------------------------------------------------------------------
+
+test("extractTextBridgeCalls：对象键后漏冒号 + 裸引号 + 未闭合块仍能还原（issue #54 实拍 1）", () => {
+  const src =
+    '<tool_call>{"name":"Bash","arguments"{"command":"cd F:/code/demo && for i in $(seq 1 150); do line="$(date +%H:%M:%S)"; j=$(grep -o \'"jobId":"[^"]*"\' "$D/active.json" | cut -d\'"\' -f4); echo "$line"; done; awk \'{$1=""; print}\' "$OUT"","description":"采样并记录每个槽的 jobId","timeout_ms":240000,"run_in_background":false}}'
+  const { text, calls } = extractTextBridgeCalls(src, [TOOL_BASH, TOOL_READ])
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].name, "Bash")
+  assert.deepEqual(Object.keys(calls[0].arguments).sort(), ["command", "description", "run_in_background", "timeout_ms"])
+  assert.equal(
+    calls[0].arguments.command,
+    'cd F:/code/demo && for i in $(seq 1 150); do line="$(date +%H:%M:%S)"; j=$(grep -o \'"jobId":"[^"]*"\' "$D/active.json" | cut -d\'"\' -f4); echo "$line"; done; awk \'{$1=""; print}\' "$OUT"',
+  )
+  assert.equal(calls[0].arguments.description, "采样并记录每个槽的 jobId")
+  assert.equal(calls[0].arguments.timeout_ms, 240000)
+  assert.equal(calls[0].arguments.run_in_background, false)
+  assert.equal(text, "")
+})
+
+test("extractTextBridgeCalls：键后漏冒号补在对象 / 数组值前，正常 JSON 不受影响", () => {
+  const arr = '<tool_call>{"name":"Bash","arguments":{"command":"ls","rest"[1,2]}}</tool_call>'
+  const r1 = extractTextBridgeCalls(arr)
+  assert.equal(r1.calls.length, 1)
+  assert.deepEqual(r1.calls[0].arguments, { command: "ls", rest: [1, 2] })
+  assert.equal(r1.text, "")
+
+  const spaced = '<tool_call>{"name":"Bash","arguments" : {"command":"echo \"x\" {y}","z":[1]}}</tool_call>'
+  const r2 = extractTextBridgeCalls(spaced)
+  assert.equal(r2.calls.length, 1)
+  assert.deepEqual(r2.calls[0].arguments, { command: 'echo "x" {y}', z: [1] })
+})
+
+// ---------------------------------------------------------------------------
 // 0.20.x tool-bridge 就有的 JSON 容错（v0.21.0 重写 text-bridge 时丢了，issue #50 补回）
 // ---------------------------------------------------------------------------
 
