@@ -262,45 +262,175 @@ function inferToolName(args, tools) {
   return matches.length === 1 ? matches[0] : null
 }
 
-// JSON 合法转义字符（\u 单独处理：后面还得跟 4 位 hex）
-const JSON_SIMPLE_ESCAPES = new Set(['"', "\\", "/", "b", "f", "n", "r", "t"])
+// ---------------------------------------------------------------------------
+// JSON 容错：模型吐的 JSON 经常不严格。normalizeJsonText / stripTrailingCommas /
+// escapeStrayQuotes 这些 0.20.x 的 tool-bridge 里都有，v0.21.0 换成 text-bridge 时
+// 没迁过来，issue #50 回归时补回（2027-01-01 实拍原注释保留）。
+// ---------------------------------------------------------------------------
 
 /**
- * 修 JSON 字符串里的非法反斜杠转义（issue #50）：模型常把正则（\s、\d、\w）或
- * Windows 路径（E:\docs）原样写进 JSON 字符串，JSON.parse 遇到就整块失败、调用
- * 被静默丢成正文。把非法转义的反斜杠补成两个（\s → 解析出字面 \s），只动字符串内部。
+ * 去掉对象 / 数组闭合前的尾逗号（字符串内的逗号不动）。
+ * 模型常见错误：`{"command":"echo hi",}`。
  */
-function repairJsonEscapes(src) {
+function stripTrailingCommas(src) {
   let out = ""
   let inStr = false
+  let esc = false
+  for (let i = 0; i < src.length; i += 1) {
+    const ch = src[i]
+    if (inStr) {
+      out += ch
+      if (esc) esc = false
+      else if (ch === "\\") esc = true
+      else if (ch === '"') inStr = false
+      continue
+    }
+    if (ch === '"') {
+      inStr = true
+      out += ch
+      continue
+    }
+    if (ch === ",") {
+      let j = i + 1
+      while (j < src.length && /\s/.test(src[j])) j += 1
+      if (src[j] === "}" || src[j] === "]") continue
+    }
+    out += ch
+  }
+  return out
+}
+
+/**
+ * 把字符串字面量里的裸引号转成 \"。
+ * 看引号后面第一个非空白字符判断它是不是真的结束：`,"}]:` 或 EOF 才算结束，
+ * 其余视为字符串内容（2027-01-01 实拍：`"command":"echo "hi" a"`）。
+ */
+function escapeStrayQuotes(src) {
+  let out = ""
+  let inStr = false
+  let esc = false
+  let strAfterColon = false
+  let lastToken = ""
+  const stack = []
   for (let i = 0; i < src.length; i += 1) {
     const ch = src[i]
     if (!inStr) {
-      if (ch === '"') inStr = true
+      if (ch === '"') {
+        inStr = true
+        strAfterColon = lastToken === ":"
+      } else if (!/\s/.test(ch)) {
+        lastToken = ch
+        if (ch === "{" || ch === "[") stack.push(ch)
+        else if (ch === "}" || ch === "]") stack.pop()
+      }
+      out += ch
+      continue
+    }
+    if (esc) {
+      esc = false
+      out += ch
+      continue
+    }
+    if (ch === "\\") {
+      esc = true
       out += ch
       continue
     }
     if (ch === '"') {
-      inStr = false
+      let j = i + 1
+      while (j < src.length && /\s/.test(src[j])) j += 1
+      const next = src[j]
+      const top = stack[stack.length - 1]
+      let closes = false
+      if (next === undefined) {
+        closes = true
+      } else if (next === "}") {
+        // 数组内部的 `"}` 不可能闭合数组（如数组元素里的 awk '{print "hi"}'）
+        closes = top !== "["
+      } else if (next === "]") {
+        // 对象值字符串内部的 `"]`（如 Python 代码 item["fontSize"]）不是字符串收尾
+        closes = top === "["
+      } else if (next === ":") {
+        // 值字符串内部的 `":`（如 grep "foo": bar）不是键收尾
+        closes = !strAfterColon
+      } else if (next === ",") {
+        // 对象内逗号后只能是下一个键 `"` 或闭合括号，数组内才允许数字/布尔/null/容器，
+        // 避免命令里的 `echo "hi", 42` 或 `echo "hi", echo "bye"` 误闭合
+        let k = j + 1
+        while (k < src.length && /\s/.test(src[k])) k += 1
+        const afterComma = src.slice(k, k + 8)
+        closes = top === "["
+          ? /^(?:["{\[\]-]|true\b|false\b|null\b|[0-9]|[}\]])/.test(afterComma)
+          : /^(?:"|[}\]])/.test(afterComma)
+      }
+      if (closes) {
+        inStr = false
+        lastToken = '"'
+        out += ch
+      } else {
+        out += '\\"'
+      }
+      continue
+    }
+    out += ch
+  }
+  return out
+}
+
+/**
+ * 逐字符归一 JSON 文本（不判合法性，调用方自行 JSON.parse）：
+ *   · 字符串内非法转义保真：`\s`、`\d`、`E:\docs` 的反斜杠双写；`\u` 后不是 4 位
+ *     十六进制也算非法转义；反引号 `\`` 沿用旧口径丢反斜杠
+ *   · 字符串内裸控制字符（换行 / 回车 / 制表符）补成 \n / \r / \t
+ * 字符串外面的内容原样不动。
+ */
+function normalizeJsonText(src) {
+  let out = ""
+  let inStr = false
+  let esc = false
+  for (let i = 0; i < src.length; i += 1) {
+    const ch = src[i]
+    if (inStr) {
+      if (esc) {
+        esc = false
+        out += ch
+        continue
+      }
+      if (ch === "\\") {
+        const nx = src[i + 1]
+        const isUnicode = nx === "u" && /^[0-9a-fA-F]{4}$/.test(src.slice(i + 2, i + 6))
+        if (nx !== undefined && !'"\\/bfnrt'.includes(nx) && !isUnicode) {
+          if (nx === "`") out += nx
+          else out += "\\\\" + nx
+          i += 1
+          continue
+        }
+        esc = true
+        out += ch
+        continue
+      }
+      if (ch === '"') {
+        inStr = false
+        out += ch
+        continue
+      }
+      if (ch === "\n") {
+        out += "\\n"
+        continue
+      }
+      if (ch === "\r") {
+        out += "\\r"
+        continue
+      }
+      if (ch === "\t") {
+        out += "\\t"
+        continue
+      }
       out += ch
       continue
     }
-    if (ch !== "\\") {
-      out += ch
-      continue
-    }
-    const next = src[i + 1]
-    if (next !== undefined && JSON_SIMPLE_ESCAPES.has(next)) {
-      out += ch + next
-      i += 1
-      continue
-    }
-    if (next === "u" && /^[0-9a-fA-F]{4}$/.test(src.slice(i + 2, i + 6))) {
-      out += src.slice(i, i + 6)
-      i += 5
-      continue
-    }
-    out += "\\\\"
+    if (ch === '"') inStr = true
+    out += ch
   }
   return out
 }
@@ -312,19 +442,39 @@ function debugLog(message) {
 }
 
 /**
- * 宽松 JSON.parse：先按原样解析；失败再修非法反斜杠转义重试一次（issue #50）。
- * 仍然失败时按 MARVIS_TEXT_BRIDGE_DEBUG=1 记一行（块长 + 两次报错位置），并抛出错误。
+ * 宽松 JSON.parse：原样解析失败后依次试转义归一（非法反斜杠 / 裸控制字符）和
+ * 结构容错组合（尾逗号 / 补截断 / 裸引号）。全失败时按
+ * MARVIS_TEXT_BRIDGE_DEBUG=1 记一行（块长 + 报错），并抛出最后一次错误。
  */
 function parseJsonLoose(src) {
-  const s = String(src).trim()
+  const raw = String(src).trim()
   try {
-    return JSON.parse(s)
+    return JSON.parse(raw)
   } catch (first) {
+    const norm = normalizeJsonText(raw)
     try {
-      return JSON.parse(repairJsonEscapes(s))
-    } catch (err) {
-      debugLog(`JSON 解析失败，块按正文保留（length=${s.length}）：原样 ${first.message}；修转义后 ${err.message}`)
-      throw err
+      return JSON.parse(norm)
+    } catch {
+      let escapedNorm
+      const getEscapedNorm = () => (escapedNorm ??= normalizeJsonText(escapeStrayQuotes(raw)))
+      const repairs = [
+        () => stripTrailingCommas(norm),
+        () => completeTruncatedJson(norm),
+        () => stripTrailingCommas(completeTruncatedJson(norm)),
+        // 先修裸引号再归一 / 去尾逗号，避免裸引号错位导致内部的 \s / \n 被跳过
+        () => stripTrailingCommas(getEscapedNorm()),
+        () => stripTrailingCommas(completeTruncatedJson(getEscapedNorm())),
+      ]
+      let lastErr = first
+      for (const repair of repairs) {
+        try {
+          return JSON.parse(repair())
+        } catch (err) {
+          lastErr = err
+        }
+      }
+      debugLog(`JSON 解析失败，块按正文保留（length=${raw.length}）：${first.message} / ${lastErr.message}`)
+      throw lastErr
     }
   }
 }

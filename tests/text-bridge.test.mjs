@@ -539,10 +539,74 @@ test("extractTextBridgeCalls：arguments 是字符串且含非法转义也能解
 })
 
 test("extractTextBridgeCalls：修不了的非 JSON 块仍原样保留", () => {
-  const src = '<tool_call>{"name":"Bash" "arguments":{"command":"ls"}}</tool_call>'
+  const src = '<tool_call>{name: "Bash"}</tool_call>'
   const { text, calls } = extractTextBridgeCalls(src)
   assert.equal(calls.length, 0)
-  assert.equal(text, '<tool_call>{"name":"Bash" "arguments":{"command":"ls"}}')
+  assert.equal(text, '<tool_call>{name: "Bash"}')
+})
+
+// ---------------------------------------------------------------------------
+// 0.20.x tool-bridge 就有的 JSON 容错（v0.21.0 重写 text-bridge 时丢了，issue #50 补回）
+// ---------------------------------------------------------------------------
+
+test("extractTextBridgeCalls：对象 / 数组的尾逗号被去掉（issue #50 回归）", () => {
+  const objCase = '<tool_call>{"name":"Bash","arguments":{"command":"ls",}}</tool_call>'
+  const r1 = extractTextBridgeCalls(objCase)
+  assert.equal(r1.calls.length, 1)
+  assert.deepEqual(r1.calls[0].arguments, { command: "ls" })
+  assert.equal(r1.text, "")
+
+  const arrCase = '<tool_call>{"name":"Bash","arguments":{"command":"ls","rest":[1,2,]}}</tool_call>'
+  const r2 = extractTextBridgeCalls(arrCase)
+  assert.equal(r2.calls.length, 1)
+  assert.deepEqual(r2.calls[0].arguments, { command: "ls", rest: [1, 2] })
+  assert.equal(r2.text, "")
+})
+
+test("extractTextBridgeCalls：去尾逗号不误伤字符串里的 ,}，和非法转义同时出现也能修", () => {
+  const src = String.raw`<tool_call>{"name":"Bash","arguments":{"command":"echo \s \",}\"",}}</tool_call>`
+  const { text, calls } = extractTextBridgeCalls(src)
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].arguments.command, 'echo \\s ",}"')
+  assert.equal(text, "")
+})
+
+test("extractTextBridgeCalls：字符串内裸引号被转义（旧容错）", () => {
+  const src = '<tool_call>{"name":"Bash","arguments":{"command":"echo "hi" a"}}</tool_call>'
+  const { text, calls } = extractTextBridgeCalls(src)
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].arguments.command, 'echo "hi" a')
+  assert.equal(text, "")
+})
+
+test("extractTextBridgeCalls：未闭合块 + 裸引号也能还原（旧容错）", () => {
+  const src = '<tool_call>{"name":"Bash","arguments":{"command":"echo "hi""}}'
+  const { text, calls } = extractTextBridgeCalls(src)
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].arguments.command, 'echo "hi"')
+  assert.equal(text, "")
+})
+
+test("extractTextBridgeCalls：字符串内裸换行 / 裸制表符补成转义（旧容错）", () => {
+  const nl = '<tool_call>{"name":"Bash","arguments":{"command":"echo a\nb"}}</tool_call>'
+  const r1 = extractTextBridgeCalls(nl)
+  assert.equal(r1.calls.length, 1)
+  assert.equal(r1.calls[0].arguments.command, "echo a\nb")
+  assert.equal(r1.text, "")
+
+  const tab = '<tool_call>{"name":"Bash","arguments":{"command":"echo a\tb"}}</tool_call>'
+  const r2 = extractTextBridgeCalls(tab)
+  assert.equal(r2.calls.length, 1)
+  assert.equal(r2.calls[0].arguments.command, "echo a\tb")
+  assert.equal(r2.text, "")
+})
+
+test("extractTextBridgeCalls：\\u 后不是 4 位 hex 的 Windows 路径按非法转义保真", () => {
+  const src = String.raw`<tool_call>{"name":"Bash","arguments":{"command":"type C:\users\demo\a.txt"}}</tool_call>`
+  const { text, calls } = extractTextBridgeCalls(src)
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].arguments.command, String.raw`type C:\users\demo\a.txt`)
+  assert.equal(text, "")
 })
 
 test("extractTextBridgeCalls：闭合块尾的幻觉闭合标签被吞掉（issue #41）", () => {
