@@ -271,6 +271,52 @@ test("extractTextBridgeCalls：未闭合的无 name 块连发（2027-01-02 实�
   assert.equal(text, "")
 })
 
+test("extractTextBridgeCalls：属性式开标签 <tool_call name=\"Bash\"> + JSON 参数（2027-01-02 实拍）", () => {
+  const src =
+    '<tool_call name="Bash">{"command":"git diff main...HEAD -- tests/text-bridge.test.mjs","description":"查看测试改动"}'
+  const { text, calls } = extractTextBridgeCalls(src)
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].name, "Bash")
+  assert.deepEqual(calls[0].arguments, {
+    command: "git diff main...HEAD -- tests/text-bridge.test.mjs",
+    description: "查看测试改动",
+  })
+  assert.equal(text, "")
+})
+
+test("extractTextBridgeCalls：属性式开标签带 </tool_call> 闭合也能还原", () => {
+  const src = '<tool_call name="Bash">{"command":"ls"}</tool_call>'
+  const { text, calls } = extractTextBridgeCalls(src)
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].name, "Bash")
+  assert.deepEqual(calls[0].arguments, { command: "ls" })
+  assert.equal(text, "")
+})
+
+test("extractTextBridgeCalls：属性式开标签单引号 name 也能还原", () => {
+  const src = "<tool_call name='Bash'>{\"command\":\"ls\"}</tool_call>"
+  const { text, calls } = extractTextBridgeCalls(src)
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].name, "Bash")
+  assert.deepEqual(calls[0].arguments, { command: "ls" })
+  assert.equal(text, "")
+})
+
+test("extractTextBridgeCalls：属性式开标签没有 name 时按本轮 tools schema 推断", () => {
+  const src = '<tool_call foo="x">{"command":"ls"}</tool_call>'
+  const { text, calls } = extractTextBridgeCalls(src, [TOOL_BASH, TOOL_READ])
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].name, "Bash")
+  assert.equal(text, "")
+})
+
+test("extractTextBridgeCalls：引号里的属性式开标签字面量不当成调用", () => {
+  const src = "const s = '<tool_call name=\"Bash\">{\"command\":\"ls\"}</tool_call>'"
+  const { text, calls } = extractTextBridgeCalls(src)
+  assert.equal(calls.length, 0)
+  assert.equal(text, src)
+})
+
 test("extractTextBridgeCalls：引号字符串里的 <tool_call> 字面量不当成调用（2027-01-02 实拍）", () => {
   const src =
     'test("x", () => {\n' +
@@ -881,6 +927,45 @@ test("loader：响应里的无 name 块按本轮 tools schema 推断还原（202
       assert.equal(msg.tool_calls.length, 1)
       assert.equal(msg.tool_calls[0].function.name, "Bash")
       assert.deepEqual(JSON.parse(msg.tool_calls[0].function.arguments), { command: "ls", description: "列目录" })
+    },
+    toolsBody,
+  )
+})
+
+test("loader：响应里的属性式开标签块还原成 tool_calls（2027-01-02 实拍）", async () => {
+  const toolsBody = () => ({
+    model: MODEL,
+    messages: [{ role: "user", content: "看测试改动" }],
+    tools: [TOOL_BASH, TOOL_READ],
+  })
+  const upstream = {
+    id: "chatcmpl-x",
+    object: "chat.completion",
+    choices: [
+      {
+        index: 0,
+        finish_reason: "stop",
+        message: {
+          role: "assistant",
+          content:
+            '<tool_call name="Bash">{"command":"git diff main...HEAD -- tests/text-bridge.test.mjs","description":"查看测试改动"}',
+        },
+      },
+    ],
+  }
+  await withHarness(
+    () => new Response(JSON.stringify(upstream), { status: 200, headers: { "content-type": "application/json" } }),
+    async ({ response }) => {
+      assert.equal(response.status, 200)
+      const parsed = await response.json()
+      const msg = parsed.choices[0].message
+      assert.equal(parsed.choices[0].finish_reason, "tool_calls")
+      assert.equal(msg.tool_calls.length, 1)
+      assert.equal(msg.tool_calls[0].function.name, "Bash")
+      assert.deepEqual(JSON.parse(msg.tool_calls[0].function.arguments), {
+        command: "git diff main...HEAD -- tests/text-bridge.test.mjs",
+        description: "查看测试改动",
+      })
     },
     toolsBody,
   )
