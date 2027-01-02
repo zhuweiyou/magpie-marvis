@@ -1524,32 +1524,546 @@ export function restoreTextBridgeCompletion(json, tools = null) {
   return { ...json, choices }
 }
 
+
+/** 块尾幻觉闭合标签的前缀（还没到可以判定的程度）：空白 / 不完整的闭合标签 */
+const ORPHAN_TAIL_PARTIAL_RE = /^(?:[ \t]*\r?\n){0,2}[ \t]*(?:<(?:\/?(?:[a-z][a-z0-9_]*)?)?)?$/i
+
+// ---------------------------------------------------------------------------
+// 流式中途嗅探（0.20.x createMidTextExtractor，v0.21.0 重写时丢失）
+// ---------------------------------------------------------------------------
+
+/**
+ * 找与开标签配对的闭合标签（`<\/tool_call\s*>`），字符串感知。
+ *
+ * 实拍（2027-01-01）：模型把协议样例当参数写进 arguments（写测试 / grep 命令），
+ * JSON 字符串里含闭合标签字面量。普通 search 在字符串内提前截断：非流式整块
+ * 解析失败透成正文，流式把半截 JSON 当正文吐出去。
+ *
+ * 跳过属性式开标签本身（引号 / 括号感知，与 scanToolOpenTag 同口径）；
+ * body 扫描时跟踪双引号字符串（含反斜杠转义），字符串内的同名文本不算闭合。
+ *
+ * @param {string} src
+ * @param {number} from 起点（通常是 bodyStart；流式 attrStyle 块传 0，块头是开标签）
+ * @returns {{ index: number, length: number } | null}
+ */
+function findToolCloseTag(src, from, { allowDesyncFallback = true } = {}) {
+  let p = from
+  // 块里含属性式开标签本身（流式 attrStyle 块）：先跳过开标签
+  if (src[p] === "<" && TOOL_OPEN_AT_START_RE.test(src.slice(p, p + 28))) {
+    const open = scanToolOpenTag(src, p)
+    if (!open) return null
+    p = open.end + 1
+  }
+  let inStr = false
+  let esc = false
+  for (let i = p; i < src.length; i += 1) {
+    const ch = src[i]
+    if (inStr) {
+      if (esc) {
+        esc = false
+        continue
+      }
+      if (ch === "\\") {
+        esc = true
+        continue
+      }
+      if (ch === '"') inStr = false
+      continue
+    }
+    if (ch === '"') {
+      inStr = true
+      continue
+    }
+    if (ch === "<") {
+      const m = TOOL_CLOSE_AT_START_RE.exec(src.slice(i))
+      if (m) return { index: i, length: m[0].length }
+    }
+  }
+  // 兜底（仅非流式 / 流尾启用，避免流中途把字符串里的 `echo '}' && echo '</tool_call>'` 提前截断）：
+  // 若奇数个未转义裸引号导致 inStr 失步，且最后一个 `}` 后紧跟空白 + 闭合标签，则回退命中它。
+  if (allowDesyncFallback && inStr) {
+    const tail = src.slice(p)
+    const nextOpen = tail.search(TOOL_OPEN_ONE_RE)
+    const scope = nextOpen >= 0 ? tail.slice(0, nextOpen) : tail
+    const lastBrace = scope.lastIndexOf("}")
+    if (lastBrace >= 0) {
+      const afterBrace = scope.slice(lastBrace + 1)
+      const ws = /^\s*/.exec(afterBrace)[0]
+      const m = TOOL_CLOSE_AT_START_RE.exec(afterBrace.slice(ws.length))
+      if (m) return { index: p + lastBrace + 1 + ws.length, length: m[0].length }
+    }
+  }
+  return null
+}
+
+/** 开标签前缀（还没扫到收尾 '>'）：原 <tool_call> 抖动变体 + 杂交 <tool invoke 前缀 */
+const TOOL_OPEN_PREFIX_RE = /^<(?:[tT](?:[oO](?:[oO](?:[lL](?:(?:_(?:[cC](?:[aA](?:[lL][lL]?)?)?)?|[a-z_]*)?|\s+(?:[iI](?:[nN](?:[vV](?:[oO](?:[kK](?:[eE])?)?)?)?)?)?)?)?)?)?)?$/
+
+/**
+ * 疑似工具调用开头判定（供流式缓冲层用）：
+ * 工具调用块只会出现在回复开头，正文开头是 { / < / ``` 的才值得缓冲。
+ */
+function looksLikeToolCallStart(text) {
+  const head = String(text ?? "").replace(/^\s+/, "")
+  if (!head) return true // 还没收到内容：继续缓冲
+  return head[0] === "{" || head[0] === "<" || head.startsWith("```")
+}
+
+/** 开标签最长扣留长度：属性式开标签可能带整段 JSON 参数，超过就判定不是开标签 */
+const TOOL_OPEN_TAG_MAX = 64 * 1024
+
+/**
+ * 在嗅探窗口里找第一个 <tool_call …>（含抖动变体）开标签（引号 / 括号感知，与 scanToolOpenTag 同口径）。
+ * @returns {{ idx:number, end:number, openLen:number, attrStyle:boolean } | { pending:number } | null}
+ */
+function findToolCallOpen(window) {
+  TOOL_OPEN_G_RE.lastIndex = 0
+  let m
+  while ((m = TOOL_OPEN_G_RE.exec(window)) !== null) {
+    const idx = m.index
+    const tag = scanToolOpenTag(window, idx)
+    if (tag) {
+      const openLen = m[0].length + 1
+      return { idx, end: tag.end, openLen, attrStyle: tag.end - idx + 1 > openLen }
+    }
+    // 还没扫到收尾 '>'：可能是跨片的开标签，扣留等下一片
+    if (window.length - idx <= TOOL_OPEN_TAG_MAX) return { pending: idx }
+  }
+  return null
+}
+/** DSML 标记最长长度上限：超过就判定不是标记，避免正文里的 '<｜' 无限扣留 */
+const DSML_MARK_MAX = 64
+/** DSML invoke 开标签（<…｜… invoke name="X">） */
+const DSML_INVOKE_OPEN_RE = /\binvoke\s+name\s*=/i
+/** DSML 块闭合：</…｜… invoke> 或 </…｜… calls>（竖线与关键字间允许无空格） */
+const DSML_BLOCK_CLOSE_RE = /<\/[^<>\n]*(?:｜|\|?DSML\|?)[^<>\n]*\s*(?:invoke|calls)\s*>/i
+/**
+ * 流中途 <tool_call> / DSML 块提取器（状态机，逐段喂数据）。
+ *
+ * 背景（2027-01-01 实测翻车）：协议要求模型把块放回复**最开头**，但模型偶尔
+ * 先说一句话再调工具——开头判定（looksLikeToolCallStart）只看第一个字符，
+ * 一旦判成普通文本就零缓冲直通，中途出现的块被当正文透给客户端，工具调用丢失。
+ *
+ * 2027-01-01 二次翻车：模型也会吐 DeepSeek 原生 DSML 标记（'<'…'｜'…'>' 形状的
+ * invoke / parameter / calls 标记），同样要在这里吞掉还原；孤立的 DSML 标记直接剥掉。
+ *
+ * 用法：正文片段按顺序喂 push()，它返回本次应当**作为正文发出**的部分。
+ * 块的内部内容被吞掉攒着；块完整后 take() 拿到解析结果；流尾 flush() 归还残料，
+ * 并把未闭合块（如 <tool_call>{...} 缺闭合标签）里能解析的调用也还原出来。
+ *
+ * 嗅探代价：普通正文里的 "<" 最多被扣留到下一字符到达（≤11 字符窗口），
+ * DSML 标记前缀最多扣留 DSML_MARK_MAX 字符，HTML / 比较符几乎无感。
+ *
+ * @returns {{
+ *   push(piece: string): string,   // 喂正文片段 → 返回可直接下发的正文（块内容不在其中）
+ *   inBlock(): boolean,            // 是否正在收集块内部
+ *   pending(): number,             // 嗅探窗口里扣留的字符数
+ *   count(): number,               // 已完整解析、待 take 的块数
+ *   hasResult(): boolean,          // 有待取的解析结果
+ *   take(): { calls: Array, rest: string }, // 取走全部块（rest 恒空串，正文已随 push 下发）
+ *   flush(): string,               // 流尾：把残料（半个块 / 窗口余料）当正文归还，能解析的块还原成 calls
+ * }}
+ */
+function createMidTextExtractor(tools) {
+  let window = "" // 嗅探窗口：攒着可能构成标记的字符
+  let inside = false // 正在收集块内部（开标记已确认，还没见到闭合标记）
+  let dsml = false // inside 时：当前块是 DSML invoke（整段交给 extractTextBridgeCalls）
+  let classic = false // inside 时：经典原生格式（«» 载荷），闭标记是 <｜tool▁call▁end｜>
+  let openTagRaw = TC_OPEN // inside 时：实际匹配到的开标签原文（用于失败回吐保真）
+  let openAttrStyle = false // inside 时：block 是否已包含属性式开标签本身
+  let block = "" // 块内部攒的内容（DSML / 属性式块含开标记本身）
+  /** 已出现在正文中的开标签名集合（小写），防止误剥配对的 XML 闭合标签 */
+  const seenOpenTags = new Set()
+  let openTagTail = ""
+  /** @type {Array<{name:string, arguments:object}>} 已完整闭合的块，按出现顺序累积 */
+  const results = []
+  let orphanTail = false // 刚成功还原一块：块尾的幻觉闭合标签顺手吞掉（issue #41）
+
+  const recordSeenOpenTags = (text) => {
+    if (!text) return
+    const combined = openTagTail + text
+    if (combined.includes("<")) {
+      const re = /<([a-z][a-z0-9_-]*)(?=[\s>])/gi
+      let m
+      while ((m = re.exec(combined)) !== null) seenOpenTags.add(m[1].toLowerCase())
+      const lt = combined.lastIndexOf("<")
+      openTagTail = lt >= 0 && combined.indexOf(">", lt) < 0 && combined.length - lt <= 64
+        ? combined.slice(lt)
+        : ""
+    } else {
+      openTagTail = ""
+    }
+  }
+
+  /** <tool_call> 闭合后的收尾：解析、累积、复位；解析不出时原样回吐不吞内容 */
+  const closeToolBlock = (closeTagRaw) => {
+    const wasAttr = openAttrStyle
+    const openRaw = openTagRaw
+    const body = block
+    const raw = wasAttr ? `${body}${closeTagRaw}` : `${openRaw}${body}${closeTagRaw}`
+    const parsed = extractTextBridgeCalls(raw, tools)
+    block = ""
+    inside = false
+    dsml = false
+    classic = false
+    openTagRaw = TC_OPEN
+    openAttrStyle = false
+    window = ""
+    if (parsed.calls.length > 0) {
+      results.push(...parsed.calls)
+      orphanTail = true
+      return parsed.text
+    }
+    recordSeenOpenTags(raw)
+    // 解析不出（如正文里引用的 <tool_call> 字样）：开标签当正文吐出，后面重新走嗅探
+    if (!wasAttr) return openRaw + feed(body + closeTagRaw)
+    return raw
+  }
+
+  /** DSML 块闭合后的收尾：解析、累积、复位；返回剥掉标记后的残余正文 */
+  const closeDsmlBlock = () => {
+    const parsed = extractTextBridgeCalls(block, tools)
+    results.push(...parsed.calls)
+    if (parsed.calls.length > 0) orphanTail = true
+    block = ""
+    inside = false
+    dsml = false
+    classic = false
+    openTagRaw = TC_OPEN
+    openAttrStyle = false
+    window = ""
+    return parsed.text
+  }
+
+  const feed = (piece) => {
+    // 块内部：全部吞掉，见到闭合标记就解析
+    if (inside) {
+      block += piece
+      if (classic) {
+        const close = block.search(/<｜tool▁call▁end｜>/)
+        if (close >= 0) {
+          const match = block.match(/<｜tool▁call▁end｜>/)[0]
+          const after = block.slice(close + match.length)
+          block = block.slice(0, close + match.length)
+          return closeDsmlBlock() + feed(after)
+        }
+        return ""
+      }
+      if (dsml) {
+        const close = block.search(DSML_BLOCK_CLOSE_RE)
+        if (close >= 0) {
+          const match = block.match(DSML_BLOCK_CLOSE_RE)[0]
+          const after = block.slice(close + match.length)
+          block = block.slice(0, close + match.length)
+          return closeDsmlBlock() + feed(after)
+        }
+        return ""
+      }
+      const close = findToolCloseTag(block, 0, { allowDesyncFallback: false })
+      if (close) {
+        const closeTagRaw = block.slice(close.index, close.index + close.length)
+        const after = block.slice(close.index + close.length)
+        block = block.slice(0, close.index)
+        // 闭合标签后面的余料继续走正常路径（可能是新的块开头）
+        return closeToolBlock(closeTagRaw) + feed(after)
+      }
+      return ""
+    }
+
+    window += piece
+    let out = ""
+    for (;;) {
+      // 块尾紧邻的幻觉闭合标签（issue #41）：刚成功还原一块后，最多隔两个换行、
+      // 未配对出现的闭合标签顺手吞掉（名字随上下文变，不局限白名单）
+      if (orphanTail) {
+        if (window === "") return out
+        const tailMatch = ORPHAN_CLOSE_TAIL_RE.exec(window)
+        if (tailMatch) {
+          if (!seenOpenTags.has(tailMatch[1].toLowerCase())) {
+            window = window.slice(tailMatch[0].length)
+            continue
+          }
+          orphanTail = false
+        } else if (window.length < 96 && ORPHAN_TAIL_PARTIAL_RE.test(window)) {
+          return out // 还没攒够，等下一片
+        } else {
+          orphanTail = false
+        }
+      }
+      const toolOpen = findToolCallOpen(window)
+      const openTool = toolOpen ? (toolOpen.pending ?? toolOpen.idx) : -1
+      const openDsml = window.search(DSML_MARK_ONE_RE)
+      let kind = ""
+      let idx = -1
+      if (openTool >= 0 && (openDsml < 0 || openTool <= openDsml)) {
+        kind = "tool"
+        idx = openTool
+      } else if (openDsml >= 0) {
+        kind = "dsml"
+        idx = openDsml
+      }
+
+      // 窗口里出现完整 <tool_call> 开标签：进入块收集
+      if (kind === "tool") {
+        if (toolOpen.pending !== undefined) {
+          // 开标签跨片：扣留等下一片
+          const prefix = window.slice(0, idx)
+          recordSeenOpenTags(prefix)
+          out += prefix
+          window = window.slice(idx)
+          return out
+        }
+        const prefix = window.slice(0, idx)
+        recordSeenOpenTags(prefix)
+        out += prefix
+        inside = true
+        dsml = false
+        openAttrStyle = toolOpen.attrStyle
+        openTagRaw = window.slice(idx, idx + toolOpen.openLen)
+        // 属性式开标签（<tool_call name="X" …>）：整个开标签收进块，
+        // closeToolBlock 原样交给 extractTextBridgeCalls 解析属性；标准式才跳过开标签
+        block = openAttrStyle ? window.slice(idx) : window.slice(idx + toolOpen.openLen)
+        window = ""
+        // 块可能在本片段内就闭合了
+        const close = findToolCloseTag(block, 0, { allowDesyncFallback: false })
+        if (close) {
+          const closeTagRaw = block.slice(close.index, close.index + close.length)
+          const after = block.slice(close.index + close.length)
+          block = block.slice(0, close.index)
+          return out + closeToolBlock(closeTagRaw) + feed(after)
+        }
+        return out
+      }
+
+      // 经典原生格式的开 / 闭标记（<｜tool▁call▁begin｜> / <｜tool▁call▁end｜>）
+      const openClassic = window.search(/<｜tool▁call▁begin｜>/)
+      if (openClassic >= 0) {
+        const prefix = window.slice(0, openClassic)
+        recordSeenOpenTags(prefix)
+        out += prefix
+        inside = true
+        dsml = false
+        classic = true
+        block = window.slice(openClassic)
+        window = ""
+        const close = block.search(/<｜tool▁call▁end｜>/)
+        if (close >= 0) {
+          const match = block.match(/<｜tool▁call▁end｜>/)[0]
+          const after = block.slice(close + match.length)
+          block = block.slice(0, close + match.length)
+          return out + closeDsmlBlock() + feed(after)
+        }
+        return out
+      }
+      const closeClassic = window.search(/<｜tool▁calls▁end｜>/)
+      if (closeClassic >= 0 && !inside) {
+        // 孤立的 calls▁end / calls▁begin：吞掉
+        const prefix = window.slice(0, closeClassic)
+        recordSeenOpenTags(prefix)
+        out += prefix
+        window = window.slice(closeClassic + "<｜tool▁calls▁end｜>".length)
+        continue
+      }
+
+      // 窗口里出现完整 DSML 标记
+      if (kind === "dsml") {
+        const mark = window.slice(idx).match(DSML_MARK_ONE_RE)[0]
+        const prefix = window.slice(0, idx)
+        recordSeenOpenTags(prefix)
+        out += prefix
+        const afterMark = window.slice(idx + mark.length)
+        if (DSML_INVOKE_OPEN_RE.test(mark)) {
+          // 进入块收集：同一片段里开标记之后的字符也必须并进 block。
+          // 此前只把 mark 放进 block、余下留在 window 里；inside 期间 window 不再被消费，
+          // closeDsmlBlock 又清空 window —— 分片边界落在开标签后时 parameter 整段丢失
+          // （实测同一条 DSML 块约 3/4 的分片步长会得到 arguments: {}）。
+          window = ""
+          inside = true
+          dsml = true
+          block = mark + afterMark
+          // 极少数情况：开、闭标记在同一片段内
+          const close = block.search(DSML_BLOCK_CLOSE_RE)
+          if (close >= 0) {
+            const match = block.match(DSML_BLOCK_CLOSE_RE)[0]
+            const after = block.slice(close + match.length)
+            block = block.slice(0, close + match.length)
+            return out + closeDsmlBlock() + feed(after)
+          }
+          return out
+        }
+        // 孤立 DSML 标记（calls begin/end、parameter 闭合残片、sep 等）：吞掉，继续找
+        window = afterMark
+        continue
+      }
+
+      // 孤立闭合标签（</tool_call> 及未配对的 </task_call> / </task_progress> / </call_call> 等）：
+      // 若前文曾出现同名开标签（如 <task_progress>50%</task_progress>），视为配对 XML 原样保留
+      const orphanMatch = ORPHAN_CLOSE_TAG_ONE_RE.exec(window)
+      if (orphanMatch) {
+        const prefix = window.slice(0, orphanMatch.index)
+        recordSeenOpenTags(prefix)
+        out += prefix
+        const tagName = orphanMatch[1].toLowerCase()
+        if (tagName !== "tool_call" && seenOpenTags.has(tagName)) {
+          out += orphanMatch[0]
+        }
+        window = window.slice(orphanMatch.index + orphanMatch[0].length)
+        continue
+      }
+
+      // 没出现完整开标记：窗口只保留「可能是标记前缀」的尾巴，其余都是确认的正文。
+      // ⚠ 从尾巴里**最后一个 '<'** 开始才可能构成标记（2027-01-01 修复：此前
+      //   '完：<to' 被整段放行，'<to' 丢了，块永远匹配不上，中途块全漏）。
+      const lt = window.lastIndexOf("<")
+      if (lt >= 0) {
+        const tail = window.slice(lt)
+        // '<tool_call' / '<tool_oll_call' 开头还没扫到收尾 '>'：
+        // 可能是跨片开标签或属性式开标签，继续扣留；扫完整了上面 findToolCallOpen 已匹配
+        const isToolPrefix =
+          (tail.length <= 24 && TOOL_OPEN_PREFIX_RE.test(tail))
+          || (TOOL_OPEN_AT_START_RE.test(tail) && tail.length <= TOOL_OPEN_TAG_MAX)
+        // DSML 标记前缀与闭合标签前缀（含空格变体如 `</tool calls>` / `</ ｜｜DSML`）
+        const isDsmlPrefix = tail.length <= DSML_MARK_MAX
+          && (/^<\/?\s*(?:｜[^<>\n]*)?$/.test(tail)
+            || /^<\|(?:DSML\|?)?[^<>\n]*$/.test(tail)
+            || /^<\/[A-Za-z_-]*(?:\s+[A-Za-z_-]*)?\s*$/.test(tail))
+        if (isToolPrefix || isDsmlPrefix) {
+          const prefix = window.slice(0, lt)
+          recordSeenOpenTags(prefix)
+          out += prefix
+          window = tail
+          return out
+        }
+        // '<' 之后不构成任何标记前缀：连同之前的都放行
+      }
+      recordSeenOpenTags(window)
+      out += window
+      window = ""
+      return out
+    }
+  }
+
+  return {
+    push(piece) {
+      if (!piece) return ""
+      return feed(piece)
+    },
+    inBlock() {
+      return inside
+    },
+    pending() {
+      return window.length
+    },
+    /** 已完整闭合的块数 */
+    count() {
+      return results.length
+    },
+    /** 取走全部解析结果（并清空）；rest 恒空串——正文都已随 push 返回值下发 */
+    take() {
+      const calls = results.splice(0)
+      return { calls, rest: "" }
+    },
+    hasResult() {
+      return results.length > 0
+    },
+    flush() {
+      let leftover = ""
+      if (inside && classic) {
+        // 经典格式块没收完：能解析就还原，解析不了剥掉标记当正文
+        const parsed = extractTextBridgeCalls(block, tools)
+        results.push(...parsed.calls)
+        leftover = parsed.text
+      } else if (inside && dsml) {
+        // DSML 块没收完（没见到闭合标记）：整段尝试解析，解析不了就剥掉标记当正文
+        const parsed = extractTextBridgeCalls(block, tools)
+        results.push(...parsed.calls)
+        leftover = parsed.text
+      } else if (inside) {
+        // <tool_call> 块没收完：可能是孤儿块（<tool_call>{...} 缺闭合标签）——尝试解析
+        // 保留实际开标签文本（openTagRaw），解析失败时原样回吐不篡改标签名
+        const raw = openAttrStyle ? block : `${openTagRaw}${block}`
+        const parsed = extractTextBridgeCalls(raw, tools)
+        if (parsed.calls.length > 0) {
+          results.push(...parsed.calls)
+          leftover = parsed.text
+        } else {
+          leftover = raw
+        }
+      }
+      leftover += window
+      inside = false
+      dsml = false
+      classic = false
+      openTagRaw = TC_OPEN
+      openAttrStyle = false
+      block = ""
+      window = ""
+      orphanTail = false
+      return leftover
+    },
+  }
+}
+
 export function restoreTextBridgeSseStream(body, tools = null) {
   const decoder = new TextDecoder()
   const encoder = new TextEncoder()
   let buffer = ""
-  const state = new Map() // choiceIndex -> { content: string }
+  // choiceIndex -> { mode: "undecided"|"stream", buffer, mid, emittedCalls, finishSeen }
+  const state = new Map()
 
-  const finishChoice = (chunk, choice, choiceIndex) => {
+  const frame = (chunk, choice, delta, finish) => ({
+    ...chunk,
+    choices: [{ ...(choice || {}), delta, finish_reason: finish }],
+  })
+
+  /** choice 收尾：开头缓冲的整段解析 / stream 模式的嗅探器残料吐完 + finish 帧 */
+  const finalizeChoice = (chunk, choice, choiceIndex) => {
     const st = state.get(choiceIndex)
     if (!st) return []
     state.delete(choiceIndex)
-    const { text, calls } = extractTextBridgeCalls(st.content, tools)
     const frames = []
-    if (calls.length > 0) {
-      const toolCalls = openAiToolCalls(calls)
-      if (text) {
-        frames.push({ ...chunk, choices: [{ ...choice, delta: { content: text }, finish_reason: null }] })
+    if (st.mode === "undecided") {
+      // 整段还在开头缓冲：按整段解析（tool_calls / 文本一次补齐）
+      const { text, calls } = extractTextBridgeCalls(st.buffer, tools)
+      const finishReason = st.finishSeen ?? "stop"
+      if (calls.length > 0) {
+        if (text) frames.push(frame(chunk, choice, { content: text }, null))
+        frames.push(frame(chunk, choice, { tool_calls: openAiToolCalls(calls) }, null))
+        frames.push(frame(chunk, choice, {}, "tool_calls"))
+        return frames
       }
-      frames.push({ ...chunk, choices: [{ ...choice, delta: { tool_calls: toolCalls }, finish_reason: null }] })
-      frames.push({ ...chunk, choices: [{ ...choice, delta: {}, finish_reason: "tool_calls" }] })
+      if (text) frames.push(frame(chunk, choice, { content: text }, null))
+      frames.push(frame(chunk, choice, {}, finishReason))
       return frames
     }
-    if (text) {
-      frames.push({ ...chunk, choices: [{ ...choice, delta: { content: text }, finish_reason: null }] })
+    // stream 模式：把嗅探器残料（半个标记 / 未闭合块）吐完
+    const leftover = trimOutgoing(st, st.mid.flush())
+    if (leftover) frames.push(frame(chunk, choice, { content: leftover }, null))
+    st.tailWs = ""
+    if (st.mid.hasResult()) {
+      const { calls } = st.mid.take()
+      if (calls.length > 0) {
+        frames.push(frame(chunk, choice, { tool_calls: openAiToolCalls(calls, st.emittedCalls) }, null))
+        st.emittedCalls += calls.length
+      }
     }
-    frames.push({ ...chunk, choices: [{ ...choice, delta: {}, finish_reason: choice.finish_reason ?? "stop" }] })
+    frames.push(frame(chunk, choice, {}, st.emittedCalls > 0 ? "tool_calls" : st.finishSeen ?? "stop"))
     return frames
+  }
+
+  /** 正文首尾空白归一（对齐整段解析的 trim）：开头空白丢掉，尾部空白先扣住、流尾再丢 */
+  const trimOutgoing = (st, text) => {
+    if (!text) return ""
+    if (st.leading) {
+      text = text.replace(/^\s+/, "")
+      if (!text) return ""
+      st.leading = false
+    }
+    text = st.tailWs + text
+    st.tailWs = ""
+    const m = /^(.*?)(\s*)$/s.exec(text)
+    st.tailWs = m[2]
+    return m[1]
   }
 
   const processChunk = (chunk) => {
@@ -1560,24 +2074,68 @@ export function restoreTextBridgeSseStream(body, tools = null) {
       const choiceIndex = Number.isInteger(choice?.index) ? choice.index : 0
       const delta = choice?.delta && typeof choice.delta === "object" ? choice.delta : {}
       const finish = choice?.finish_reason ?? null
-      const hasContent = typeof delta.content === "string" && delta.content !== ""
-      if (hasContent) {
-        const st = state.get(choiceIndex) ?? { content: "" }
-        st.content += delta.content
-        state.set(choiceIndex, st)
-        changed = true
-      }
+      const piece = typeof delta.content === "string" ? delta.content : ""
       const restDelta = { ...delta }
       if ("content" in restDelta) delete restDelta.content
-      if (Object.keys(restDelta).length > 0) {
-        out.push({ ...chunk, choices: [{ ...choice, delta: restDelta, finish_reason: null }] })
+
+      let st = state.get(choiceIndex)
+
+      // 正文：开头疑似工具调用先缓冲 → 判普通文本后直通，中途块由嗅探器增量抓取
+      let outText = ""
+      let outCalls = []
+      if (piece !== "") {
+        if (!st) {
+          st = { mode: "undecided", buffer: "", mid: null, emittedCalls: 0, finishSeen: null, leading: true, tailWs: "" }
+          state.set(choiceIndex, st)
+        }
         changed = true
+        if (st.mode === "undecided") {
+          st.buffer += piece
+          if (st.buffer.trim() === "") {
+            // 只有空白：还没法定
+          } else if (looksLikeToolCallStart(st.buffer)) {
+            // 疑似工具调用开头：继续缓冲
+          } else {
+            st.mode = "stream"
+            st.mid = createMidTextExtractor(tools)
+            outText = st.mid.push(st.buffer)
+            st.buffer = ""
+            if (st.mid.hasResult()) outCalls = st.mid.take().calls
+          }
+        } else {
+          outText = st.mid.push(piece)
+          if (st.mid.hasResult()) outCalls = st.mid.take().calls
+        }
       }
+
+      if (outText !== "" && st) outText = trimOutgoing(st, outText)
+      const deltaOut = { ...restDelta }
+      if (outText !== "") deltaOut.content = outText
+      if (outCalls.length > 0 && st) {
+        deltaOut.tool_calls = openAiToolCalls(outCalls, st.emittedCalls)
+        st.emittedCalls += outCalls.length
+      }
+      if (Object.keys(deltaOut).length > 0) {
+        out.push(frame(chunk, choice, deltaOut, null))
+        changed = true
+      } else if (piece === "" && Object.keys(restDelta).length === 0 && finish === null) {
+        out.push({ ...chunk, choices: [choice] })
+      }
+
+      // finish：开头还在缓冲 / 块没闭合时先扣住，等流尾或块闭合后再发
       if (finish !== null) {
         changed = true
-        for (const f of finishChoice(chunk, { ...choice, finish_reason: finish }, choiceIndex)) out.push(f)
-      } else if (!hasContent && Object.keys(restDelta).length === 0) {
-        out.push({ ...chunk, choices: [choice] })
+        if (!st) {
+          out.push({ ...chunk, choices: [choice] })
+        } else if (st.mode === "undecided" || st.mid.inBlock()) {
+          st.finishSeen = finish
+        } else {
+          st.finishSeen = finish
+          for (const f of finalizeChoice(chunk, choice, choiceIndex)) out.push(f)
+        }
+      } else if (st && st.finishSeen !== null && st.mode === "stream" && !st.mid.inBlock()) {
+        // 之前扣住的 finish 现在可以补发（块刚闭合）
+        for (const f of finalizeChoice(chunk, choice, choiceIndex)) out.push(f)
       }
     }
     if (!changed) return [chunk]
@@ -1587,8 +2145,9 @@ export function restoreTextBridgeSseStream(body, tools = null) {
   const flushAll = (chunk) => {
     const frames = []
     for (const [idx] of state) {
-      frames.push(...finishChoice(chunk ?? {}, { index: idx, finish_reason: "stop" }, idx))
+      frames.push(...finalizeChoice(chunk ?? {}, { index: idx }, idx))
     }
+    state.clear()
     return frames
   }
 
@@ -1647,6 +2206,7 @@ export function restoreTextBridgeSseStream(body, tools = null) {
     }),
   )
 }
+
 
 export async function restoreTextBridgeResponse(res, { wantsStream = false, tools = null } = {}) {
   if (!res || !res.body) return res

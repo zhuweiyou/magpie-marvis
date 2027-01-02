@@ -1342,6 +1342,104 @@ test("restoreTextBridgeResponse：流式 SSE 里正文含 <tool_call> 字样 + �
 })
 
 // ---------------------------------------------------------------------------
+// 流式增量提取（0.20.x createMidTextExtractor 行为，v0.21.0 重写时丢失）
+// ---------------------------------------------------------------------------
+
+const sseChunk = (delta, finish = null) =>
+  JSON.stringify({
+    id: "x",
+    object: "chat.completion.chunk",
+    model: "m",
+    choices: [{ index: 0, delta, finish_reason: finish }],
+  })
+
+const collectSseFrames = async (src) => {
+  const res = new Response(src, { status: 200, headers: { "content-type": "text/event-stream" } })
+  const out = await restoreTextBridgeResponse(res, { wantsStream: true })
+  const text = await out.text()
+  const frames = []
+  for (const line of text.split("\n")) {
+    if (!line.startsWith("data:")) continue
+    const p = line.slice(5).trim()
+    if (!p || p === "[DONE]") continue
+    frames.push(JSON.parse(p).choices?.[0])
+  }
+  return frames
+}
+
+test("restoreTextBridgeResponse：流式 SSE 普通文本边到边发，不再攒到 finish", async () => {
+  let src = ""
+  for (const piece of ["你好", "！今天", "天气不错。"]) src += `data: ${sseChunk({ content: piece })}\n\n`
+  src += `data: ${sseChunk({}, "stop")}\n\ndata: [DONE]\n\n`
+  const frames = await collectSseFrames(src)
+  const contentFrames = frames.filter((c) => typeof c?.delta?.content === "string" && c.delta.content !== "")
+  assert.ok(contentFrames.length >= 2, `应增量下发，实际 content 帧数: ${contentFrames.length}`)
+  const finishIdx = frames.findIndex((c) => c?.finish_reason)
+  const lastContentIdx = frames.reduce((acc, c, i) => (c?.delta?.content ? i : acc), -1)
+  assert.ok(lastContentIdx >= 0 && lastContentIdx < finishIdx)
+  assert.equal(contentFrames.map((c) => c.delta.content).join(""), "你好！今天天气不错。")
+  assert.equal(frames[finishIdx].finish_reason, "stop")
+})
+
+test("restoreTextBridgeResponse：流式正文 + 中途块——正文先发，块还原成 tool_calls 帧", async () => {
+  const full = '我先查一下。\n<tool_call>{"name":"Bash","arguments":{"command":"ls"}}</tool_call>'
+  let src = ""
+  for (let i = 0; i < full.length; i += 5) src += `data: ${sseChunk({ content: full.slice(i, i + 5) })}\n\n`
+  src += `data: ${sseChunk({}, "stop")}\n\ndata: [DONE]\n\n`
+  const frames = await collectSseFrames(src)
+  const content = frames.map((c) => c?.delta?.content ?? "").join("")
+  const calls = frames.flatMap((c) => c?.delta?.tool_calls ?? [])
+  assert.equal(content, "我先查一下。")
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].function.name, "Bash")
+  assert.deepEqual(JSON.parse(calls[0].function.arguments), { command: "ls" })
+  const finish = frames.find((c) => c?.finish_reason)
+  assert.equal(finish.finish_reason, "tool_calls")
+  // 正文帧在 tool_calls 帧之前（先到的正文不被块拖住）
+  const firstContentIdx = frames.findIndex((c) => c?.delta?.content)
+  const firstCallsIdx = frames.findIndex((c) => c?.delta?.tool_calls)
+  assert.ok(firstContentIdx >= 0 && firstContentIdx < firstCallsIdx)
+})
+
+test("restoreTextBridgeResponse：流式开头疑似块整段缓冲，finish 前不吐内容帧", async () => {
+  const full = '<tool_call>{"name":"read","arguments":{"path":"/tmp/a.txt"}}</tool_call>'
+  let src = ""
+  for (let i = 0; i < full.length; i += 6) src += `data: ${sseChunk({ content: full.slice(i, i + 6) })}\n\n`
+  src += `data: ${sseChunk({}, "stop")}\n\ndata: [DONE]\n\n`
+  const frames = await collectSseFrames(src)
+  const finish = frames.find((c) => c?.finish_reason)
+  assert.equal(finish.finish_reason, "tool_calls")
+  assert.equal(frames.filter((c) => c?.delta?.content).length, 0)
+  const calls = frames.flatMap((c) => c?.delta?.tool_calls ?? [])
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].function.name, "read")
+})
+
+test("restoreTextBridgeResponse：流式正文后接 DSML invoke / 经典格式也能中途还原", async () => {
+  const dsml = '先说一句。\n<|DSML| invoke name="Bash"><|DSML| parameter name="command" string="true">ls</|DSML| parameter></|DSML| invoke>'
+  let src = ""
+  for (let i = 0; i < dsml.length; i += 5) src += `data: ${sseChunk({ content: dsml.slice(i, i + 5) })}\n\n`
+  src += `data: ${sseChunk({}, "stop")}\n\ndata: [DONE]\n\n`
+  const frames = await collectSseFrames(src)
+  const calls = frames.flatMap((c) => c?.delta?.tool_calls ?? [])
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].function.name, "Bash")
+  assert.equal(frames.map((c) => c?.delta?.content ?? "").join(""), "先说一句。")
+  assert.equal(frames.find((c) => c?.finish_reason).finish_reason, "tool_calls")
+
+  const classic =
+    "<｜tool▁call▁begin｜>function«Bash»arguments«{\"command\":\"ls\"}»<｜tool▁call▁end｜>"
+  src = ""
+  for (let i = 0; i < classic.length; i += 4) src += `data: ${sseChunk({ content: classic.slice(i, i + 4) })}\n\n`
+  src += `data: ${sseChunk({}, "stop")}\n\ndata: [DONE]\n\n`
+  const frames2 = await collectSseFrames(src)
+  const calls2 = frames2.flatMap((c) => c?.delta?.tool_calls ?? [])
+  assert.equal(calls2.length, 1)
+  assert.equal(calls2[0].function.name, "Bash")
+  assert.deepEqual(JSON.parse(calls2[0].function.arguments), { command: "ls" })
+})
+
+// ---------------------------------------------------------------------------
 // loader 集成
 // ---------------------------------------------------------------------------
 
