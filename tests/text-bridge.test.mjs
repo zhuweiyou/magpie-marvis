@@ -364,6 +364,79 @@ test("extractTextBridgeCalls：正文里测试代码字符串含多个 <tool_cal
   assert.equal(text, src)
 })
 
+// 2027-01-02 实拍：模型在 command 里写含 <tool_call>/</tool_call> 字面量的测试脚本，
+// 闭合标签用 indexOf 找会被字符串里的字面量提前截断，整块解析失败。
+const SCRIPT_WITH_TAGS =
+  "cat > /tmp/check.mjs <<'EOF'\n" +
+  "const cases = {\n" +
+  '  \'A\': \'<tool_call>{"name":"Bash","arguments":{"command":"ls"}}</tool_call>\',\n' +
+  '  \'B\': \'<tool_call name="Bash">{"command":"ls"}</tool_call>\',\n' +
+  "}\n" +
+  "EOF\n" +
+  "node /tmp/check.mjs"
+
+test("extractTextBridgeCalls：JSON 字符串里含 </tool_call> 字面量的闭合块也能还原（2027-01-02 实拍）", () => {
+  const src =
+    '<tool_call>{"name":"Bash","arguments":{"command":' +
+    JSON.stringify(SCRIPT_WITH_TAGS) +
+    ',"description":"验证"}}</tool_call>'
+  const { text, calls } = extractTextBridgeCalls(src)
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].name, "Bash")
+  assert.equal(calls[0].arguments.command, SCRIPT_WITH_TAGS)
+  assert.equal(calls[0].arguments.description, "验证")
+  assert.equal(text, "")
+})
+
+test("extractTextBridgeCalls：未闭合块里 JSON 字符串含 </tool_call> 字面量也能还原", () => {
+  const src =
+    '<tool_call>{"name":"Bash","arguments":{"command":' + JSON.stringify(SCRIPT_WITH_TAGS) + "}"
+  const { text, calls } = extractTextBridgeCalls(src)
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].arguments.command, SCRIPT_WITH_TAGS)
+  assert.equal(text, "")
+})
+
+test("extractTextBridgeCalls：无 name 块里 JSON 字符串含 </tool_call> 字面量按 schema 推断还原", () => {
+  const src = '<tool_call>{"command":' + JSON.stringify(SCRIPT_WITH_TAGS) + "}</tool_call>"
+  const { text, calls } = extractTextBridgeCalls(src, [TOOL_BASH, TOOL_READ])
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].name, "Bash")
+  assert.equal(calls[0].arguments.command, SCRIPT_WITH_TAGS)
+  assert.equal(text, "")
+})
+
+test("extractTextBridgeCalls：含 </tool_call> 字面量的块后正文保留", () => {
+  const src =
+    "前文\n" +
+    '<tool_call>{"name":"Bash","arguments":{"command":' +
+    JSON.stringify(SCRIPT_WITH_TAGS) +
+    "}}</tool_call>\n后文"
+  const { text, calls } = extractTextBridgeCalls(src)
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].arguments.command, SCRIPT_WITH_TAGS)
+  assert.equal(text, "前文\n\n后文")
+})
+
+test("extractTextBridgeCalls：引号里的 <tool_call> 字面量 + 后面含 </tool_call> 字面量的真块仍能还原", () => {
+  const src =
+    "const s = '<tool_call>{\"name\":\"Bash\",\"arguments\":{\"command\":\"ls\"}}</tool_call>'\n" +
+    '<tool_call>{"name":"Bash","arguments":{"command":' +
+    JSON.stringify(SCRIPT_WITH_TAGS) +
+    "}}</tool_call>"
+  const { text, calls } = extractTextBridgeCalls(src)
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].arguments.command, SCRIPT_WITH_TAGS)
+  assert.match(text, /^const s = /)
+})
+
+test("extractTextBridgeCalls：JSON 后跟杂字再 </tool_call> 的块不解析（原样保留）", () => {
+  const src = '<tool_call>{"name":"Bash","arguments":{"command":"x"}} extra</tool_call>'
+  const { text, calls } = extractTextBridgeCalls(src)
+  assert.equal(calls.length, 0)
+  assert.equal(text, '<tool_call>{"name":"Bash","arguments":{"command":"x"}} extra')
+})
+
 test("extractTextBridgeCalls：合法块尾部重复的 </tool_call> 残留被剥掉（2027-01-02 循环反馈）", () => {
   const src = '<tool_call>{"name":"Bash","arguments":{"command":"ls"}}</tool_call>' + "</tool_call>".repeat(5)
   const { text, calls } = extractTextBridgeCalls(src)
