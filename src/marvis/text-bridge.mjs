@@ -274,10 +274,16 @@ export function prepareTextBridgeRequest(json) {
 
   // Flatten history: assistant tool_calls become text blocks; tool results become user text.
   const flat = []
-  for (const message of rest) {
-    if (!message || typeof message !== "object") {
-      flat.push(message)
+  for (const rawMessage of rest) {
+    if (!rawMessage || typeof rawMessage !== "object") {
+      flat.push(rawMessage)
       continue
+    }
+    let message = rawMessage
+    if (message.role === "assistant") {
+      // 历史 assistant 正文里泄漏的 DSML 标记每轮清洗（否则模型照着学）
+      const content = sanitizeLeakedHistoryContent(message.content, tools)
+      if (content !== message.content) message = { ...message, content }
     }
     if (message.role === "assistant" && Array.isArray(message.tool_calls) && message.tool_calls.length > 0) {
       const blocks = []
@@ -1221,6 +1227,36 @@ function extractDsmlInvokes(text, calls) {
   }
   if (last === 0) return text
   return out + text.slice(last)
+}
+
+/** 泛 DSML 标记：'<' 与 '>' 之间夹全角竖线或 DSML 字样的标签（旧 DSML_MARK_RE 口径） */
+const DSML_MARK_RE = /<[^<>\n]*(?:｜|\|?DSML\|?)[^<>\n]*>/g
+const DSML_MARK_ONE_RE = /<[^<>\n]*(?:｜|\|?DSML\|?)[^<>\n]*>/
+
+/**
+ * 清洗 assistant 历史正文里泄漏的 DSML 标记（0.20.x sanitizeLeakedHistoryText）：
+ * 历史里一旦出现模型吐出的 DSML 原文，下一轮它会照着学。只处理含 DSML 标记的
+ * 文本：解析出的调用直接丢弃（泄漏的调用没被执行过），其余标记剥掉；不含 DSML
+ * 的文本原样返回，避免误伤正常讨论 <tool_call> 协议的正文。
+ */
+function sanitizeLeakedHistoryText(text, tools) {
+  if (typeof text !== "string" || !text) return text
+  if (!DSML_MARK_ONE_RE.test(text)) return text
+  return extractTextBridgeCalls(text, tools).text
+}
+
+function sanitizeLeakedHistoryContent(content, tools) {
+  if (typeof content === "string") return sanitizeLeakedHistoryText(content, tools)
+  if (!Array.isArray(content)) return content
+  let changed = false
+  const out = content.map((part) => {
+    if (!part || typeof part.text !== "string") return part
+    const s = sanitizeLeakedHistoryText(part.text, tools)
+    if (s === part.text) return part
+    changed = true
+    return { ...part, text: s }
+  })
+  return changed ? out : content
 }
 
 /**

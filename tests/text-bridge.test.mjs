@@ -855,6 +855,28 @@ test("restoreTextBridgeCompletion：未知工具名被过滤后不生成 tool_ca
   assert.equal(out.choices[0].finish_reason, "stop")
 })
 
+// ---------------------------------------------------------------------------
+// 历史 DSML 泄漏清洗（0.20.x sanitizeLeakedHistory，v0.21.0 丢失）
+// ---------------------------------------------------------------------------
+
+test("prepareTextBridgeRequest：assistant 历史里的 DSML 泄漏标记被清洗（字符串 / content 数组）", () => {
+  const leaked =
+    '历史泄漏：<|DSML| invoke name="Bash"><|DSML| parameter name="command" string="true">ls</|DSML| parameter></|DSML| invoke> 结束'
+  const out = prepareTextBridgeRequest({ messages: [{ role: "assistant", content: leaked }] })
+  assert.equal(out.messages[1].content, "历史泄漏： 结束")
+
+  const arr = prepareTextBridgeRequest({
+    messages: [{ role: "assistant", content: [{ type: "text", text: leaked }] }],
+  })
+  assert.equal(arr.messages[1].content[0].text, "历史泄漏： 结束")
+
+  // 不含 DSML 的正文原样（讨论 <tool_call> 协议不误伤）
+  const normal = prepareTextBridgeRequest({
+    messages: [{ role: "assistant", content: "我们在讨论 <tool_call> 协议的写法" }],
+  })
+  assert.equal(normal.messages[1].content, "我们在讨论 <tool_call> 协议的写法")
+})
+
 test("extractTextBridgeCalls：闭合块尾的幻觉闭合标签被吞掉（issue #41）", () => {
   const src = '<tool_call>{"name":"Bash","arguments":{"command":"ls"}}</tool_call>\n\n</result_removed>'
   const { text, calls } = extractTextBridgeCalls(src)
