@@ -905,7 +905,7 @@ function escapeArgumentQuotes(raw, tools, compactTag) {
   const tail = /}\s*}$/.exec(raw)
   // 标准标签保留既有的无 schema 和截断块容错。新标签不做无依据的引号猜测。
   if (!header || !tail || !Array.isArray(tools) || !tools.length) {
-    return compactTag ? raw : escapeStrayQuotes(raw)
+    return raw
   }
   const matches = tools.filter((tool) => toolFunction(tool)?.name === header[1])
   if (matches.length !== 1) return raw
@@ -960,7 +960,9 @@ function callFromJson(inner, tools, compactTag) {
   try {
     parsed = parseJsonLoose(s, (fixed, raw) => {
       if (!compactTag && fixed !== raw) return escapeStrayQuotes(fixed)
-      return escapeArgumentQuotes(fixed, tools, compactTag)
+      const repaired = escapeArgumentQuotes(fixed, tools, compactTag)
+      // 扁平 schema 无法定位边界时，标准标签仍走原有的嵌套参数容错。
+      return !compactTag && repaired === fixed ? escapeStrayQuotes(fixed) : repaired
     })
   } catch {
     return null
@@ -995,7 +997,7 @@ function callFromJson(inner, tools, compactTag) {
  * 开标签时视为引用，不解析；正文里正常的调用块前面是换行 / 空白 / 标点，不受影响。
  */
 function afterQuote(text, pos) {
-  if (/^<toolcall\b/i.test(text.slice(pos, pos + 10))) {
+  if (/^<tool_?call\b/i.test(text.slice(pos, pos + 11))) {
     const context = createLiteralContext()
     context.push(text.slice(0, pos))
     return context.quoted()
@@ -1739,22 +1741,59 @@ function parseXmlInvoke(open, body, tools) {
   return { name, arguments: { ...args } }
 }
 
+function extractOtherBlocks(text, calls, tools) {
+  text = extractAttributeToolBlocks(text, calls, tools)
+  text = extractClosedToolBlocks(text, calls, tools)
+  text = extractUnclosedToolBlocks(text, calls, tools)
+  text = extractDsmlInvokes(text, calls, tools)
+  return extractLooseParameterCalls(text, calls, tools)
+}
+
+// 以完整 XML 调用为分界，先解析它前面的工具块，避免按协议分组改变调用顺序。
+// JSON 字符串中的 XML 示例属于参数内容，不能切开外层 JSON。
 function extractXmlInvokes(text, calls, tools) {
   const context = createLiteralContext()
   let rest = ""
   let pos = 0
+  let scan = 0
+  let contextStart = 0
   for (;;) {
-    const open = XML_INVOKE_OPEN.exec(text.slice(pos))
-    if (!open) return rest + extractLooseParameterCalls(text.slice(pos), calls, tools)
-    const start = pos + open.index
-    context.push(text.slice(pos, start))
-    rest += extractLooseParameterCalls(text.slice(pos, start), calls, tools)
+    const open = XML_INVOKE_OPEN.exec(text.slice(scan))
+    if (!open) return rest + extractOtherBlocks(text.slice(pos), calls, tools)
+    const start = scan + open.index
+    while (scan < start) {
+      const tool = findToolOpen(text.slice(scan, start))
+      if (tool < 0) break
+      const tag = scanToolOpenTag(text, scan + tool)
+      scan = tag ? tag.end + 1 : scan + tool + 1
+      while (scan < start && /\s/.test(text[scan])) scan += 1
+      if (text[scan] === "{") scan = Math.max(scan, scanJsonObjectEnd(text, scan))
+    }
+    if (scan > start) continue
+    context.push(text.slice(contextStart, start))
     const bodyStart = start + open[0].length
+    // 引用中的 XML 不分段，否则后续 JSON 示例会丢失开头的 Markdown 分隔符。
+    if (context.quoted()) {
+      contextStart = start
+      scan = bodyStart
+      continue
+    }
+    rest += extractOtherBlocks(text.slice(pos, start), calls, tools)
     const close = XML_INVOKE_CLOSE.exec(text.slice(bodyStart))
-    if (!close) return rest + text.slice(start)
+    if (!close) {
+      const next = findToolOpen(text, bodyStart)
+      if (next < 0) return rest + text.slice(start)
+      rest += text.slice(start, next)
+      pos = next
+      scan = next
+      contextStart = next
+      continue
+    }
     const bodyEnd = bodyStart + close.index
     pos = bodyEnd + close[0].length
-    const call = context.quoted() ? null : parseXmlInvoke(open[0], text.slice(bodyStart, bodyEnd), tools)
+    scan = pos
+    contextStart = pos
+    const call = parseXmlInvoke(open[0], text.slice(bodyStart, bodyEnd), tools ?? [])
     context.push(">")
     if (call) calls.push(call)
     else rest += text.slice(start, pos)
@@ -1837,18 +1876,8 @@ function extractLooseParameterCalls(text, calls, tools) {
  */
 export function extractTextBridgeCalls(input, tools = null) {
   const original = String(input ?? "")
-  let text = original
   const calls = []
-
-  text = extractAttributeToolBlocks(text, calls, tools)
-
-  text = extractClosedToolBlocks(text, calls, tools)
-
-  text = extractUnclosedToolBlocks(text, calls, tools)
-
-  text = extractDsmlInvokes(text, calls, tools)
-
-  text = extractXmlInvokes(text, calls, tools ?? [])
+  let text = extractXmlInvokes(original, calls, tools)
 
   text = text.replace(DSML_ANY_TAG_RE, "")
 
@@ -2102,7 +2131,7 @@ function createMidTextExtractor(tools) {
   const seenOpenTags = new Set()
   let openTagTail = ""
   let followsQuote = false
-  const quotedToolBlock = () => /^<toolcall\b/i.test(openTagRaw) ? context.quoted() : followsQuote
+  const quotedToolBlock = () => /^<tool_?call\b/i.test(openTagRaw) ? context.quoted() : followsQuote
   /** @type {Array<{name:string, arguments:object}>} 已完整闭合的块，按出现顺序累积 */
   const results = []
   let orphanTail = false // 刚成功还原一块：块尾的幻觉闭合标签顺手吞掉（issue #41）
@@ -2141,11 +2170,15 @@ function createMidTextExtractor(tools) {
     openAttrStyle = false
     window = ""
     if (quoted) {
+      if (!wasAttr && TOOL_OPEN_ONE_RE.test(body)) {
+        recordSeenOpenTags(openRaw)
+        return openRaw + feed(body + closeTagRaw)
+      }
       recordSeenOpenTags(raw)
       return raw
     }
     const parsed = extractTextBridgeCalls(raw, tools)
-    if (parsed.calls.length > 0) {
+    if (parsed.calls.length > 0 || parsed.text === "") {
       results.push(...parsed.calls)
       orphanTail = true
       return parsed.text
@@ -2538,7 +2571,7 @@ function createMidTextExtractor(tools) {
         // 保留实际开标签文本（openTagRaw），解析失败时原样回吐不篡改标签名
         const raw = openAttrStyle ? block : `${openTagRaw}${block}`
         const parsed = quotedToolBlock() ? null : extractTextBridgeCalls(raw, tools)
-        if (parsed?.calls.length > 0) {
+        if (parsed && (parsed.calls.length > 0 || parsed.text === "")) {
           results.push(...parsed.calls)
           leftover = parsed.text
         } else {

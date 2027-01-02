@@ -1838,6 +1838,72 @@ const xmlParams = '<parameter name="command">echo "demo" < a > b</parameter>\n' 
 const xmlCall = { name: "PowerShell", arguments: { command: 'echo "demo" < a > b', timeout: 42, ratio: 0.25, quiet: false } }
 const invoke = (body) => '<invoke name="PowerShell">' + body + "</invoke>"
 
+async function assertBridgePaths(input, tools, calls) {
+  assert.deepEqual(extractTextBridgeCalls(input, tools), { text: "", calls })
+  for (const prefix of ["", "正文"]) {
+    const src = [...(prefix + input)].map((content) => "data: " + sseChunk({ content }) + "\n\n").join("")
+    const frames = await collectSseFrames(src + "data: " + sseChunk({}, "stop") + "\n\ndata: [DONE]\n\n", { tools })
+    const streamed = frames.flatMap((frame) => frame.delta?.tool_calls ?? [])
+    assert.deepEqual(streamed.map((call) => ({
+      name: call.function.name,
+      arguments: JSON.parse(call.function.arguments),
+    })), calls)
+    assert.equal(frames.map((frame) => frame.delta?.content).join(""), prefix)
+  }
+}
+
+const todoBlock = '<tool_call>{"name":"TodoWrite","arguments":{"todos":[{"content":"say "hi" now","status":"pending"}]}}</tool_call>'
+const todoTool = {
+  type: "function",
+  function: { name: "TodoWrite", parameters: { type: "object", properties: { todos: { type: "array", items: { type: "object" } } } } },
+}
+const todoCall = { name: "TodoWrite", arguments: { todos: [{ content: 'say "hi" now', status: "pending" }] } }
+
+test("标准标签保留嵌套参数和缺少 properties 时的裸引号容错", async () => {
+  await assertBridgePaths(todoBlock, [todoTool], [todoCall])
+  await assertBridgePaths(todoBlock, [{ name: "TodoWrite" }], [todoCall])
+  const compact = todoBlock.replaceAll("tool_call", "toolcall")
+  assert.deepEqual(extractTextBridgeCalls(compact, [todoTool]), { text: compact, calls: [] })
+})
+
+test("标准标签修复裸引号后过滤未知工具，不把原文回吐到正文", async () => {
+  await assertBridgePaths(todoBlock.replace("TodoWrite", "Unknown"), [todoTool], [])
+})
+
+test("混合 XML 和 JSON 调用按出现顺序还原，重复调用不丢失", async () => {
+  const xml = invoke(xmlParams)
+  const json = '<tool_call>{"name":"TodoWrite","arguments":{"todos":[]}}</tool_call>'
+  const empty = { name: "TodoWrite", arguments: { todos: [] } }
+  const tools = [todoTool, xmlTool]
+  await assertBridgePaths(xml + json, tools, [xmlCall, empty])
+  await assertBridgePaths(json + xml + json + xml, tools, [empty, xmlCall, empty, xmlCall])
+})
+
+test("JSON 参数里的单引号 XML 示例不拆成调用，后续真实 XML 仍可还原", async () => {
+  const command = "<invoke name='PowerShell'><parameter name='command'>demo</parameter></invoke>"
+  const call = { name: "PowerShell", arguments: { command } }
+  const json = "<tool_call>" + JSON.stringify(call) + "</tool_call>"
+  await assertBridgePaths(json + invoke(xmlParams), [xmlTool], [call, xmlCall])
+})
+
+test("同一行内代码里的 XML 和 JSON 示例都不生成调用", async () => {
+  for (const tag of ["tool_call", "toolcall"]) {
+    const json = "<" + tag + ">" + JSON.stringify(xmlCall) + "</" + tag + ">"
+    const input = "示例：`" + invoke(xmlParams) + json + "`"
+    assert.deepEqual(extractTextBridgeCalls(input, [xmlTool]), { text: input, calls: [] })
+    const src = [...input].map((content) => "data: " + sseChunk({ content }) + "\n\n").join("")
+    const frames = await collectSseFrames(src + "data: [DONE]\n\n", { tools: [xmlTool] })
+    assert.equal(frames.map((frame) => frame.delta?.content).join(""), input)
+    assert.ok(!frames.some((frame) => frame.delta?.tool_calls))
+  }
+})
+
+test("未闭合 invoke 后的独立标准调用仍可还原", () => {
+  const prefix = '<invoke name="PowerShell">'
+  const json = "<tool_call>" + JSON.stringify(xmlCall) + "</tool_call>"
+  assert.deepEqual(extractTextBridgeCalls(prefix + json, [xmlTool]), { text: prefix, calls: [xmlCall] })
+})
+
 test("两种标签在行内代码、嵌套围栏和中文引用中均保留原文", async () => {
   for (const block of [invoke(xmlParams), POWERSHELL_SAMPLE]) {
     const tools = [block === POWERSHELL_SAMPLE ? TOOL_POWERSHELL : xmlTool]
