@@ -1,6 +1,6 @@
 import test from "node:test"
 import assert from "node:assert/strict"
-import { mkdtempSync, rmSync } from "node:fs"
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 
@@ -11,6 +11,7 @@ import {
   extractTextBridgeCalls,
   restoreTextBridgeCompletion,
   restoreTextBridgeResponse,
+  flushTextBridgeDebugLog,
 } from "../src/marvis/text-bridge.mjs"
 
 const MODEL = "main-auto"
@@ -2218,4 +2219,158 @@ test("loader：流式桥接响应——普通文本直通，不误伤正常回�
     },
     toolsBody,
   )
+})
+
+// ---------------------------------------------------------------------------
+// 还原诊断日志（issue #57）：MARVIS_TEXT_BRIDGE_DEBUG=1 时写 JSONL 到文件
+// ---------------------------------------------------------------------------
+
+async function withDebugLog(run) {
+  const dir = mkdtempSync(join(tmpdir(), "marvis-text-bridge-debug-"))
+  const file = join(dir, "debug.jsonl")
+  const oldDebug = process.env.MARVIS_TEXT_BRIDGE_DEBUG
+  const oldFile = process.env.MARVIS_TEXT_BRIDGE_DEBUG_FILE
+  process.env.MARVIS_TEXT_BRIDGE_DEBUG = "1"
+  process.env.MARVIS_TEXT_BRIDGE_DEBUG_FILE = file
+  try {
+    await run(file)
+  } finally {
+    await flushTextBridgeDebugLog()
+    if (oldDebug === undefined) delete process.env.MARVIS_TEXT_BRIDGE_DEBUG
+    else process.env.MARVIS_TEXT_BRIDGE_DEBUG = oldDebug
+    if (oldFile === undefined) delete process.env.MARVIS_TEXT_BRIDGE_DEBUG_FILE
+    else process.env.MARVIS_TEXT_BRIDGE_DEBUG_FILE = oldFile
+    rmSync(dir, { recursive: true, force: true })
+  }
+}
+
+function readDebugRecords(file) {
+  if (!existsSync(file)) return []
+  return readFileSync(file, "utf8")
+    .split("\n")
+    .filter(Boolean)
+    .map((line) => JSON.parse(line))
+}
+
+test("诊断日志：debug 打开时把一次还原结果写进文件（块数 / tool_calls / 尾部转义）", async () => {
+  await withDebugLog(async (file) => {
+    const content = '第一行\n<tool_call>{"name":"Bash","arguments":{"command":"ls"}}</tool_call>'
+    const json = {
+      choices: [{ index: 0, finish_reason: "stop", message: { role: "assistant", content } }],
+    }
+    restoreTextBridgeCompletion(json, [TOOL_BASH])
+    await flushTextBridgeDebugLog()
+    const records = readDebugRecords(file)
+    assert.equal(records.length, 1)
+    const rec = records[0]
+    assert.equal(rec.kind, "completion")
+    assert.equal(rec.choice, 0)
+    assert.equal(rec.blocks, 1)
+    assert.equal(rec.contentLength, content.length)
+    assert.equal(rec.contentTail, JSON.stringify(content.slice(-200)).slice(1, -1))
+    assert.ok(rec.contentTail.includes("\\n"), "换行保持转义可见")
+    assert.deepEqual(rec.reasons, [])
+    assert.equal(rec.toolCalls.length, 1)
+    assert.equal(rec.toolCalls[0].name, "Bash")
+    assert.equal(rec.toolCalls[0].arguments, '{"command":"ls"}')
+    assert.equal(rec.toolCalls[0].argumentsLength, 16)
+  })
+})
+
+test("诊断日志：没还原成功时记下保留原文的理由（JSON 不完整 / 白名单 / 无外壳裸 JSON / 无块标记）", async () => {
+  await withDebugLog(async (file) => {
+    const mkJson = (content) => ({
+      choices: [{ index: 0, finish_reason: "stop", message: { role: "assistant", content } }],
+    })
+    restoreTextBridgeCompletion(
+      mkJson('<tool_call>{"name":"Bash","arguments":{"command":"ls"} broken t</tool_call>'),
+      [TOOL_BASH],
+    )
+    restoreTextBridgeCompletion(mkJson('<tool_call>{"name":"NotExist","arguments":{}}</tool_call>'), [TOOL_BASH])
+    restoreTextBridgeCompletion(mkJson('{"foo":"bar"}'), [TOOL_BASH])
+    restoreTextBridgeCompletion(mkJson("普通正文，没有块"), [TOOL_BASH])
+    await flushTextBridgeDebugLog()
+    const records = readDebugRecords(file)
+    assert.equal(records.length, 4)
+    assert.equal(records[0].toolCalls.length, 0)
+    assert.ok(records[0].reasons.some((r) => r.includes("JSON 不完整")), JSON.stringify(records[0].reasons))
+    assert.ok(records[1].reasons.includes("名字不在 tools 白名单：NotExist"), JSON.stringify(records[1].reasons))
+    assert.ok(records[2].reasons.includes("无外壳裸 JSON"), JSON.stringify(records[2].reasons))
+    assert.equal(records[2].blocks, 1)
+    assert.equal(records[3].blocks, 0)
+    assert.deepEqual(records[3].reasons, ["无块标记"])
+  })
+})
+
+test("诊断日志：contentTail 只保留尾部 200 字", async () => {
+  await withDebugLog(async (file) => {
+    const content = `${"A".repeat(300)}\nEND`
+    restoreTextBridgeCompletion(
+      { choices: [{ index: 0, finish_reason: "stop", message: { role: "assistant", content } }] },
+      [TOOL_BASH],
+    )
+    await flushTextBridgeDebugLog()
+    const rec = readDebugRecords(file)[0]
+    assert.equal(rec.contentLength, content.length)
+    assert.equal(rec.contentTail, JSON.stringify(content.slice(-200)).slice(1, -1))
+    assert.ok(rec.contentTail.endsWith("\\nEND"))
+  })
+})
+
+test("诊断日志：流式还原结束写一条 stream 记录", async () => {
+  await withDebugLog(async (file) => {
+    const chunk = (delta, finish = null) =>
+      JSON.stringify({
+        id: "x",
+        object: "chat.completion.chunk",
+        model: "m",
+        choices: [{ index: 0, delta, finish_reason: finish }],
+      })
+    const full = '<tool_call>{"name":"Bash","arguments":{"command":"ls"}}</tool_call>'
+    let src = ""
+    for (let i = 0; i < full.length; i += 6) src += `data: ${chunk({ content: full.slice(i, i + 6) })}\n\n`
+    src += `data: ${chunk({}, "stop")}\n\ndata: [DONE]\n\n`
+    const res = new Response(src, { status: 200, headers: { "content-type": "text/event-stream" } })
+    const out = await restoreTextBridgeResponse(res, { wantsStream: true, tools: [TOOL_BASH] })
+    await out.text()
+    await flushTextBridgeDebugLog()
+    const records = readDebugRecords(file)
+    assert.equal(records.length, 1)
+    assert.equal(records[0].kind, "stream")
+    assert.equal(records[0].blocks, 1)
+    assert.equal(records[0].toolCalls.length, 1)
+    assert.equal(records[0].toolCalls[0].name, "Bash")
+    assert.ok(records[0].contentTail.includes("<tool_call>"))
+  })
+})
+
+test("诊断日志：开关关闭时不写文件", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "marvis-text-bridge-nodebug-"))
+  const file = join(dir, "debug.jsonl")
+  const oldDebug = process.env.MARVIS_TEXT_BRIDGE_DEBUG
+  const oldFile = process.env.MARVIS_TEXT_BRIDGE_DEBUG_FILE
+  delete process.env.MARVIS_TEXT_BRIDGE_DEBUG
+  process.env.MARVIS_TEXT_BRIDGE_DEBUG_FILE = file
+  try {
+    restoreTextBridgeCompletion(
+      {
+        choices: [
+          {
+            index: 0,
+            finish_reason: "stop",
+            message: { role: "assistant", content: '<tool_call>{"name":"Bash","arguments":{"command":"ls"}}</tool_call>' },
+          },
+        ],
+      },
+      [TOOL_BASH],
+    )
+    await flushTextBridgeDebugLog()
+    assert.equal(existsSync(file), false)
+  } finally {
+    if (oldDebug === undefined) delete process.env.MARVIS_TEXT_BRIDGE_DEBUG
+    else process.env.MARVIS_TEXT_BRIDGE_DEBUG = oldDebug
+    if (oldFile === undefined) delete process.env.MARVIS_TEXT_BRIDGE_DEBUG_FILE
+    else process.env.MARVIS_TEXT_BRIDGE_DEBUG_FILE = oldFile
+    rmSync(dir, { recursive: true, force: true })
+  }
 })

@@ -85,3 +85,20 @@ curl -s http://127.0.0.1:3425/v1/images/generations \
 - `n` 最多 4（逐个排队生成，时间翻倍）
 - 不支持 `/images/edits`（返回 400）；Magpie Image 的 `reference_images` 编辑/合成也不可用
 - 在对话里选 `marvis-image` 会返回本地 404（提示去「生图模型」里选）
+
+## 排查工具调用还原
+
+工具调用走文本桥接（`<tool_call>…</tool_call>` 块）。遇到「工具没调起来、参数散在正文里」时，打开诊断开关后重试：
+
+```bash
+MARVIS_TEXT_BRIDGE_DEBUG=1
+```
+
+每次响应还原会往 `~/.cache/magpie/marvis-text-bridge-debug.jsonl` 追加一行 JSON（可用 `MARVIS_TEXT_BRIDGE_DEBUG_FILE` 指定别的路径），字段：
+
+- `contentTail`：原始 content 尾部 200 字（换行保持 `\n` 转义）
+- `blocks`：识别到的块数
+- `toolCalls`：还原出的工具名 + 参数前 200 字
+- `reasons`：没还原成功时保留原文的理由（JSON 不完整 / 名字不在 tools 白名单 / 无外壳裸 JSON / 无块标记等）
+
+把出问题的那一行贴到 issue 即可。诊断不改变还原行为，写文件失败会被静默忽略。
