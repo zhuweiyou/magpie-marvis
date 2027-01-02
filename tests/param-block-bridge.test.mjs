@@ -394,3 +394,57 @@ test("param-block：真机日志回归——<parameter name=\"Bash\"> 充当外�
   })
   assert.equal(finishReasons.at(-1), "tool_calls")
 })
+test("param-block：PR #63 评审回归——old_string 含 </parameter>\\n<parameter name=\"fake\"> 不提前截断且不多出参数", () => {
+  const oldCode = 'const a = "</parameter>\n<parameter name="fake">boom</parameter>";'
+  const newCode = 'const a = "clean";'
+  const reply = [
+    '<tool_call name="Edit">',
+    '<parameter name="file_path">src/example.mjs</parameter>',
+    `<parameter name="old_string">${oldCode}</parameter>`,
+    `<parameter name="new_string">${newCode}</parameter>`,
+    "</tool_call>",
+  ].join("\n")
+
+  const { text, calls } = extractTextBridgeCalls(reply, TOOLS, { protocol: "param-block" })
+  assert.equal(text, "")
+  assert.equal(calls.length, 1)
+  assert.deepEqual(calls[0], {
+    name: "Edit",
+    arguments: {
+      file_path: "src/example.mjs",
+      old_string: oldCode,
+      new_string: newCode,
+    },
+  })
+})
+
+test("param-block：PR #63 评审回归——正文引号/反引号里的示例不当成真实调用（非流式 + 2-char 流式）", async () => {
+  const proseOnly = [
+    '不要这样写："<parameter name="file_path">a.js</parameter>"',
+    "测试代码里会出现 `'<tool_call name=\"Read\"><parameter name=\"file_path\">a.js</parameter></tool_call>'`。",
+  ].join("\n")
+
+  const nonStream = extractTextBridgeCalls(proseOnly, TOOLS, { protocol: "param-block" })
+  assert.equal(nonStream.calls.length, 0)
+  assert.equal(nonStream.text, proseOnly)
+
+  // 2-char 流式同样不误触发
+  const pieces = []
+  for (let i = 0; i < proseOnly.length; i += 2) pieces.push(proseOnly.slice(i, i + 2))
+  pieces.push({ id: "chatcmpl-1", choices: [{ index: 0, delta: {}, finish_reason: "stop" }] })
+  const outStream = restoreTextBridgeSseStream(makeSseStream(pieces), TOOLS, { protocol: "param-block" })
+  const frames = await collectSse(outStream)
+  const contentText = frames.map((f) => f.choices?.[0]?.delta?.content ?? "").join("")
+  const toolCalls = frames.flatMap((f) => f.choices?.[0]?.delta?.tool_calls ?? [])
+  assert.equal(contentText, proseOnly)
+  assert.equal(toolCalls.length, 0)
+
+  // 引号示例后紧跟真实调用：示例保留在正文，真实调用正常还原
+  const mixed =
+    '示例是 `<parameter name="file_path">fake.js</parameter>`，下面执行真正的读取：\n' +
+    '<tool_call name="Read">\n<parameter name="file_path">real.js</parameter>\n</tool_call>'
+  const mixedOut = extractTextBridgeCalls(mixed, TOOLS, { protocol: "param-block" })
+  assert.equal(mixedOut.text, '示例是 `<parameter name="file_path">fake.js</parameter>`，下面执行真正的读取：')
+  assert.equal(mixedOut.calls.length, 1)
+  assert.deepEqual(mixedOut.calls[0], { name: "Read", arguments: { file_path: "real.js" } })
+})

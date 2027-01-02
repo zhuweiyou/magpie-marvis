@@ -253,13 +253,81 @@ function tryParseJsonObject(raw) {
   }
 }
 
+const NEXT_PARAM_AFTER_CLOSE_RE =
+  /^[ \t\r\n]*<(?:[|｜]+DSML[|｜]+\s*)?parameter\s+name=["']([^"']+)["'][^>]*>/i
+const END_OR_WRAPPER_AFTER_CLOSE_RE =
+  /^[ \t\r\n]*(?:$|<(?:tool_call|invoke|function_call)\b|<\/(?:tool_call|tool_calls|invoke|function_call|function_calls|[|｜]+DSML[|｜]+\s*(?:invoke|calls)|dev\/null)>(?:[ \t]*\r?\n|[ \t]*$|[ \t]*<))/i
+
+/**
+ * Returns true if the opening tag at `pos` appears inside an inline quoted string
+ * ('...', "...", `...`) on the same line, so prose/code examples are never misparsed as calls.
+ */
+function isQuotedLiteral(text, pos) {
+  if (pos <= 0) return false
+  const prev = text[pos - 1]
+  if (prev === "'" || prev === '"' || prev === "`") return true
+  const lineStart = Math.max(text.lastIndexOf("\n", pos - 1), text.lastIndexOf("\r", pos - 1)) + 1
+  const line = text.slice(lineStart, pos)
+  let inSingle = false
+  let inDouble = false
+  let inTick = false
+  for (let i = 0; i < line.length; i += 1) {
+    const ch = line[i]
+    if (ch === "\\" && (inSingle || inDouble || inTick)) {
+      i += 1
+      continue
+    }
+    if (ch === "`" && !inSingle && !inDouble) {
+      inTick = !inTick
+    } else if (ch === '"' && !inSingle && !inTick) {
+      inDouble = !inDouble
+    } else if (ch === "'" && !inDouble && !inTick) {
+      const before = i > 0 ? line[i - 1] : ""
+      const after = i + 1 < line.length ? line[i + 1] : ""
+      if (!(/[a-zA-Z0-9]/.test(before) && /[a-zA-Z0-9]/.test(after))) {
+        inSingle = !inSingle
+      }
+    }
+  }
+  return inSingle || inDouble || inTick
+}
+
+/** Collect valid parameter names from tools schema (for a specific tool, or union across all tools). */
+function validParamNamesFor(tools, toolName = null) {
+  if (!Array.isArray(tools) || tools.length === 0) return null
+  if (toolName) {
+    const tool = lookupTool(tools, toolName)
+    if (!tool) return null
+    const schema = toolSchemaOf(tool)
+    const props = schema && typeof schema.properties === "object" && schema.properties ? schema.properties : null
+    if (!props) return null
+    const set = new Set(Object.keys(props))
+    for (const k of ARG_CONTAINER_KEYS) set.add(k)
+    return set.size > 0 ? set : null
+  }
+  const set = new Set(["name", ...ARG_CONTAINER_KEYS])
+  for (const tool of tools) {
+    const fn = toolFunction(tool)
+    if (fn && typeof fn.name === "string" && fn.name.trim()) set.add(fn.name.trim())
+    const schema = toolSchemaOf(tool)
+    const props = schema && typeof schema.properties === "object" && schema.properties ? schema.properties : null
+    if (props) {
+      for (const k of Object.keys(props)) set.add(k)
+    }
+  }
+  return set.size > 0 ? set : null
+}
+
 /**
  * Scan <parameter name="...">...</parameter> pairs inside a slice.
- * Handles literal </parameter> inside code by preferring a closing tag followed by
- * whitespace + next <parameter, wrapper close, hallucinated close, or EOF.
+ * Handles literal </parameter> (and even </parameter>\n<parameter name="fake">) inside code
+ * by checking schema-valid next parameter names and avoiding duplicate-key early splits.
  */
-function scanParameters(src, startPos = 0, { stopAtNonParam = false } = {}) {
+function scanParameters(src, startPos = 0, { stopAtNonParam = false, validParamNames = null, tools = null } = {}) {
   const params = []
+  let activeValidParams = validParamNames
+  const seenParams = new Set()
+  const allowedTools = allowedToolNames(tools)
   let pos = startPos
   let lastEnd = startPos
 
@@ -282,37 +350,67 @@ function scanParameters(src, startPos = 0, { stopAtNonParam = false } = {}) {
     const valStart = openMatch.index + openMatch[0].length
 
     // Recover unclosed empty wrapper like `<parameter name="Bash">\n<parameter name="command">...`
-    const immediateNextParam = /^[ \t\r\n]*(<(?:[|｜]+DSML[|｜]+\s*)?parameter\s+name=["'][^"']+["'][^>]*>)/i.exec(
+    const immediateNextParam = /^[ \t\r\n]*(<(?:[|｜]+DSML[|｜]+\s*)?parameter\s+name=["']([^"']+)["'][^>]*>)/i.exec(
       src.slice(valStart),
     )
     if (immediateNextParam) {
-      const nextParamOffset = valStart + immediateNextParam[0].length - immediateNextParam[1].length
-      params.push({ name: paramName, value: "" })
-      lastEnd = nextParamOffset
-      pos = nextParamOffset
-      continue
+      const nextName = immediateNextParam[2].trim()
+      const isToolWrapper = allowedTools && allowedTools.has(paramName)
+      const nextAllowed = isToolWrapper
+        ? !validParamNamesFor(tools, paramName) || validParamNamesFor(tools, paramName).has(nextName)
+        : !activeValidParams || activeValidParams.has(nextName)
+      if (nextAllowed) {
+        if (isToolWrapper) {
+          activeValidParams = validParamNamesFor(tools, paramName) ?? activeValidParams
+        }
+        const nextParamOffset = valStart + immediateNextParam[0].length - immediateNextParam[1].length
+        params.push({ name: paramName, value: "" })
+        seenParams.add(paramName)
+        lastEnd = nextParamOffset
+        pos = nextParamOffset
+        continue
+      }
     }
 
-    // Find the real closing </parameter> tag
+    seenParams.add(paramName)
+
+    // Find the real closing </parameter> tag, skipping literal </parameter> inside code values
     PARAM_CLOSE_RE.lastIndex = valStart
     let chosenClose = null
+    let fallbackClose = null
     let cm
     while ((cm = PARAM_CLOSE_RE.exec(src)) !== null) {
       const afterClose = src.slice(cm.index + cm[0].length)
-      if (
-        /^[ \t\r\n]*(?:$|<(?:[|｜]+DSML[|｜]+\s*)?parameter\s+name=|<(?:tool_call|invoke|function_call)\b|<\/(?:tool_call|tool_calls|invoke|function_call|function_calls|[|｜]+DSML[|｜]+\s*(?:invoke|calls)|[a-zA-Z0-9_./:-]+)>(?:[ \t]*\r?\n|[ \t]*$|[ \t]*<))/i.test(
-          afterClose,
-        )
-      ) {
+      const nextParamAfter = NEXT_PARAM_AFTER_CLOSE_RE.exec(afterClose)
+      if (nextParamAfter) {
+        const nextName = nextParamAfter[1].trim()
+        const isSchemaValidNext = (!activeValidParams || activeValidParams.has(nextName)) && !seenParams.has(nextName)
+        if (isSchemaValidNext) {
+          chosenClose = cm
+          break
+        }
+        // Literal `</parameter>\n<parameter name="fake">` inside code — do not terminate early
+        continue
+      }
+      if (END_OR_WRAPPER_AFTER_CLOSE_RE.test(afterClose)) {
         chosenClose = cm
         break
       }
-      if (!chosenClose) chosenClose = cm
+      if (!fallbackClose) fallbackClose = cm
     }
+    if (!chosenClose) chosenClose = fallbackClose
 
     // Recover unclosed intermediate `<parameter name="X">val\n<parameter name="Y">...`
     LINE_PARAM_OPEN_RE.lastIndex = valStart
-    const nextLineParam = LINE_PARAM_OPEN_RE.exec(src)
+    let nextLineParam = null
+    let lm
+    while ((lm = LINE_PARAM_OPEN_RE.exec(src)) !== null) {
+      const candidateName = lm[1].trim()
+      if ((!activeValidParams || activeValidParams.has(candidateName)) && !seenParams.has(candidateName)) {
+        nextLineParam = lm
+        break
+      }
+    }
     if (nextLineParam) {
       const nextTagStart = nextLineParam.index + (nextLineParam[0].startsWith("\r\n") ? 2 : 1)
       let splitAtNextParam = !chosenClose
@@ -442,12 +540,24 @@ export function extractParamBlockCalls(text, tools = null) {
     }
 
     const useWrapper = wrapMatch && (!paramMatch || wrapMatch.index <= paramMatch.index)
+    const matchIdx = useWrapper ? wrapMatch.index : paramMatch.index
+
+    // Skip quoted/backticked examples in prose or test code (e.g. `"<parameter ...>"`)
+    if (isQuotedLiteral(text, matchIdx)) {
+      out += text.slice(cursor, matchIdx + 1)
+      cursor = matchIdx + 1
+      continue
+    }
 
     if (useWrapper) {
       const toolName = wrapMatch[1].trim()
       const bodyStart = wrapMatch.index + wrapMatch[0].length
 
-      const { params, end: paramsEnd } = scanParameters(text, bodyStart, { stopAtNonParam: true })
+      const { params, end: paramsEnd } = scanParameters(text, bodyStart, {
+        stopAtNonParam: true,
+        validParamNames: validParamNamesFor(tools, toolName),
+        tools,
+      })
       const wsAfter = /^[ \t\r\n]*/.exec(text.slice(paramsEnd))
       const afterWs = paramsEnd + (wsAfter ? wsAfter[0].length : 0)
       const closeAt = new RegExp("^" + WRAPPER_CLOSE_RE.source, "i").exec(text.slice(afterWs))
@@ -469,7 +579,11 @@ export function extractParamBlockCalls(text, tools = null) {
       cursor = nextPos
     } else {
       // Bare <parameter name="...">...</parameter> group without outer wrapper
-      const { params, end } = scanParameters(text, paramMatch.index, { stopAtNonParam: true })
+      const { params, end } = scanParameters(text, paramMatch.index, {
+        stopAtNonParam: true,
+        validParamNames: validParamNamesFor(tools, null),
+        tools,
+      })
       const built = buildCallFromParams(null, params, tools)
       if (built) {
         out += text.slice(cursor, paramMatch.index)
@@ -495,11 +609,21 @@ export function createParamBlockStreamExtractor(tools = null, { fallbackExtract 
   let inside = false
   let blockBuffer = ""
   let window = ""
+  let lineTail = ""
   const results = []
 
   const START_PREFIXES = ["<tool_call", "<invoke", "<function_call", "<parameter", "<|DSML|", "<｜DSML｜"]
   const LEGACY_MID_START_RE = /<(?:tool_call|invoke|function_call|[|｜]+DSML[|｜]+\s*(?:invoke|function_calls?))(?:\s|>)/i
   const MAX_PREFIX_LEN = 14
+
+  function trackEmitted(str) {
+    if (!str) return str
+    const nl = Math.max(str.lastIndexOf("\n"), str.lastIndexOf("\r"))
+    if (nl >= 0) lineTail = str.slice(nl + 1)
+    else lineTail += str
+    if (lineTail.length > 512) lineTail = lineTail.slice(-512)
+    return str
+  }
 
   function partialStartLen(str) {
     const maxCheck = Math.min(str.length, MAX_PREFIX_LEN)
@@ -510,12 +634,25 @@ export function createParamBlockStreamExtractor(tools = null, { fallbackExtract 
     return 0
   }
 
+  function findFirstUnquoted(re, str) {
+    const combined = lineTail + str
+    const offset = lineTail.length
+    re.lastIndex = 0
+    let m
+    while ((m = re.exec(str)) !== null) {
+      if (!isQuotedLiteral(combined, offset + m.index)) return m
+      if (!re.global) break
+    }
+    return null
+  }
+
   function findStartIndex(str) {
-    WRAPPER_OPEN_RE.lastIndex = 0
-    PARAM_OPEN_RE.lastIndex = 0
-    const wm = WRAPPER_OPEN_RE.exec(str)
-    const pm = PARAM_OPEN_RE.exec(str)
-    const lm = typeof fallbackExtract === "function" ? LEGACY_MID_START_RE.exec(str) : null
+    const wm = findFirstUnquoted(WRAPPER_OPEN_RE, str)
+    const pm = findFirstUnquoted(PARAM_OPEN_RE, str)
+    const lm =
+      typeof fallbackExtract === "function"
+        ? findFirstUnquoted(new RegExp(LEGACY_MID_START_RE.source, "gi"), str)
+        : null
     const candidates = [
       wm ? { idx: wm.index, wrapped: true } : null,
       pm ? { idx: pm.index, wrapped: false } : null,
@@ -545,7 +682,7 @@ export function createParamBlockStreamExtractor(tools = null, { fallbackExtract 
       window += chunk
       const found = findStartIndex(window)
       if (found) {
-        const emitted = window.slice(0, found.idx)
+        const emitted = trackEmitted(window.slice(0, found.idx))
         blockBuffer = window.slice(found.idx)
         window = ""
         inside = true
@@ -555,14 +692,17 @@ export function createParamBlockStreamExtractor(tools = null, { fallbackExtract 
       const lastLt = window.lastIndexOf("<")
       if (lastLt >= 0 && window.length - lastLt <= 96 && !window.slice(lastLt).includes(">")) {
         const tail = window.slice(lastLt).toLowerCase()
-        if (START_PREFIXES.some((p) => p.toLowerCase().startsWith(tail) || tail.startsWith(p.toLowerCase()))) {
-          const emitted = window.slice(0, lastLt)
+        if (
+          !isQuotedLiteral(lineTail + window, lineTail.length + lastLt) &&
+          START_PREFIXES.some((p) => p.toLowerCase().startsWith(tail) || tail.startsWith(p.toLowerCase()))
+        ) {
+          const emitted = trackEmitted(window.slice(0, lastLt))
           window = window.slice(lastLt)
           return emitted
         }
       }
       const keep = partialStartLen(window)
-      const emitted = window.slice(0, window.length - keep)
+      const emitted = trackEmitted(window.slice(0, window.length - keep))
       window = window.slice(window.length - keep)
       return emitted
     },
