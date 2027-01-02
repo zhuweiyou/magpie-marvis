@@ -294,6 +294,24 @@ function stripOrphanCloseTags(text) {
 }
 
 /**
+ * 块尾偶发幻觉闭合标签（issue #41）：刚吐完工具块后，模型会把闭合标签临时拼成
+ * 跟当前语义相关的名字（实拍 `</result_removed>`）。名字随上下文变化，不适合加进
+ * 白名单穷举，也不适合在正文全局剥离（会误伤正常 XML / 模板片段）。
+ * 折中：只在工具块尾之后、中间只隔空白、且全文找不到配对开标签时，吞掉这一个标签。
+ */
+const ORPHAN_CLOSE_TAIL_RE = /^(?:[ \t]*\r?\n){0,2}[ \t]*<\/([a-z][a-z0-9_]*)[ \t]*>/
+
+function skipOrphanCloseTag(text, pos) {
+  const m = ORPHAN_CLOSE_TAIL_RE.exec(text.slice(pos))
+  if (!m) return pos
+  const name = m[1]
+  const opens = (text.match(new RegExp("<" + name + "(?=[\\s>/])", "g")) ?? []).length
+  const closes = (text.match(new RegExp("</" + name + "[ \\t]*>", "g")) ?? []).length
+  if (closes <= opens) return pos
+  return pos + m[0].length
+}
+
+/**
  * 抽取闭合的 <tool_call>...</tool_call> 块。
  * 正文里可能先出现 <tool_call> 字样（2027-01-02 实拍：引用提交标题「未闭合 <tool_call> 块…」），
  * 不能用惰性正则一把匹配——第一次匹配会把后面真正的块一起吞掉。这里逐个开标签尝试：
@@ -302,7 +320,14 @@ function stripOrphanCloseTags(text) {
 function extractClosedToolBlocks(text, calls) {
   let out = ""
   let pos = 0
+  let sawCall = false
   for (;;) {
+    // 上一块成功解析后，紧邻块尾的幻觉闭合标签顺手吞掉（issue #41）
+    if (sawCall) {
+      const after = skipOrphanCloseTag(text, pos)
+      if (after !== pos) pos = after
+    }
+    sawCall = false
     const open = text.indexOf(TC_OPEN, pos)
     if (open < 0) break
     const close = text.indexOf(TC_CLOSE, open + TC_OPEN.length)
@@ -317,6 +342,11 @@ function extractClosedToolBlocks(text, calls) {
     out += text.slice(pos, open)
     calls.push(call)
     pos = close + TC_CLOSE.length
+    sawCall = true
+  }
+  if (sawCall) {
+    const after = skipOrphanCloseTag(text, pos)
+    if (after !== pos) pos = after
   }
   out += text.slice(pos)
   return out
@@ -450,27 +480,26 @@ function extractUnclosedToolBlocks(text, calls) {
     out += text.slice(last, idx)
     calls.push(call)
     last = truncated ? text.length : end
+    // 块尾紧邻的幻觉闭合标签也一并吞掉（issue #41）
+    if (!truncated) last = skipOrphanCloseTag(text, last)
     idx = text.indexOf(TC_OPEN, last)
   }
   if (last === 0) return text
   return out + text.slice(last)
 }
 
-/**
- * Pull tool-call blocks and DSML invoke blocks out of a text reply.
- * @returns {{ text: string, calls: { name: string, arguments: Record<string, unknown> }[] }}
- */
-export function extractTextBridgeCalls(input) {
-  let text = String(input ?? "")
-  const calls = []
-
-  text = extractClosedToolBlocks(text, calls)
-
-  text = extractUnclosedToolBlocks(text, calls)
-
-  text = text.replace(DSML_INVOKE_RE, (whole, attrs, body) => {
+/** DSML invoke 块抽出；块尾紧邻的幻觉闭合标签同样顺手吞掉（issue #41）。 */
+function extractDsmlInvokes(text, calls) {
+  let out = ""
+  let last = 0
+  DSML_INVOKE_RE.lastIndex = 0
+  let m
+  while ((m = DSML_INVOKE_RE.exec(text))) {
+    const whole = m[0]
+    const attrs = m[1]
+    const body = m[2]
     const name = attrValue(attrs, "name").trim()
-    if (!name) return whole
+    if (!name) continue
     const args = {}
     DSML_PARAM_RE.lastIndex = 0
     let pm
@@ -491,8 +520,27 @@ export function extractTextBridgeCalls(input) {
       }
     }
     calls.push({ name, arguments: args })
-    return ""
-  })
+    out += text.slice(last, m.index)
+    last = skipOrphanCloseTag(text, m.index + whole.length)
+    DSML_INVOKE_RE.lastIndex = last
+  }
+  if (last === 0) return text
+  return out + text.slice(last)
+}
+
+/**
+ * Pull tool-call blocks and DSML invoke blocks out of a text reply.
+ * @returns {{ text: string, calls: { name: string, arguments: Record<string, unknown> }[] }}
+ */
+export function extractTextBridgeCalls(input) {
+  let text = String(input ?? "")
+  const calls = []
+
+  text = extractClosedToolBlocks(text, calls)
+
+  text = extractUnclosedToolBlocks(text, calls)
+
+  text = extractDsmlInvokes(text, calls)
 
   text = text.replace(DSML_ANY_TAG_RE, "")
 

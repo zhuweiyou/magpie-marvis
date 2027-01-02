@@ -295,6 +295,115 @@ test("prepareTextBridgeRequest：历史 assistant content 里的 </tool_call> �
   assert.equal(out.messages[3].content, "继续 </tool_call>")
 })
 
+test("extractTextBridgeCalls：闭合块尾的幻觉闭合标签被吞掉（issue #41）", () => {
+  const src = '<tool_call>{"name":"Bash","arguments":{"command":"ls"}}</tool_call>\n\n</result_removed>'
+  const { text, calls } = extractTextBridgeCalls(src)
+  assert.equal(calls.length, 1)
+  assert.equal(text, "")
+})
+
+test("extractTextBridgeCalls：多个工具块连续、每块尾都带幻觉闭合标签时都吞掉", () => {
+  const src =
+    '<tool_call>{"name":"Bash","arguments":{"command":"ls"}}</tool_call>\n</result_removed>\n' +
+    '<tool_call>{"name":"Bash","arguments":{"command":"pwd"}}</tool_call>\n</other_gone>'
+  const { text, calls } = extractTextBridgeCalls(src)
+  assert.equal(calls.length, 2)
+  assert.equal(text, "")
+})
+
+test("extractTextBridgeCalls：未闭合块尾的幻觉闭合标签同样被吞掉", () => {
+  const src = '<tool_call>{"name":"Bash","arguments":{"command":"ls"}}\n</result_removed>'
+  const { text, calls } = extractTextBridgeCalls(src)
+  assert.equal(calls.length, 1)
+  assert.equal(text, "")
+})
+
+test("extractTextBridgeCalls：DSML invoke 块尾的幻觉闭合标签同样被吞掉", () => {
+  const src =
+    '<|DSML| invoke name="read">\n<|DSML| parameter name="path" string="true">/tmp/a.txt</|DSML| parameter>\n</|DSML| invoke>\n</result_removed>'
+  const { text, calls } = extractTextBridgeCalls(src)
+  assert.equal(calls.length, 1)
+  assert.equal(text, "")
+})
+
+test("extractTextBridgeCalls：块尾标签在正文里有配对开标签时不吞（不误伤正常 XML）", () => {
+  const src = '<tool_call>{"name":"Bash","arguments":{"command":"ls"}}</tool_call>\n<config>\n</config>'
+  const { text, calls } = extractTextBridgeCalls(src)
+  assert.equal(calls.length, 1)
+  assert.match(text, /<config>/)
+  assert.match(text, /<\/config>/)
+})
+
+test("extractTextBridgeCalls：没有工具块时，正文里的孤立闭合标签保持不动", () => {
+  const src = "只是引用了一个标签：</result_removed>"
+  const { text, calls } = extractTextBridgeCalls(src)
+  assert.equal(calls.length, 0)
+  assert.equal(text, src)
+})
+
+test("extractTextBridgeCalls：块尾幻觉标签离得太远（隔正文段落）时不吞", () => {
+  const src =
+    '<tool_call>{"name":"Bash","arguments":{"command":"ls"}}</tool_call>\n\n再补充一句结论。\n\n</result_removed>'
+  const { text, calls } = extractTextBridgeCalls(src)
+  assert.equal(calls.length, 1)
+  assert.match(text, /再补充一句结论。\n\n<\/result_removed>/)
+})
+
+test("restoreTextBridgeCompletion：块尾幻觉标签被吞掉，content 里不残留", () => {
+  const json = {
+    id: "chatcmpl-x",
+    object: "chat.completion",
+    choices: [
+      {
+        index: 0,
+        finish_reason: "stop",
+        message: {
+          role: "assistant",
+          content:
+            '记下了。\n\n<tool_call>{"name":"Bash","arguments":{"command":"ls"}}</tool_call>\n\n</result_removed>',
+        },
+      },
+    ],
+  }
+  const out = restoreTextBridgeCompletion(json)
+  const msg = out.choices[0].message
+  assert.equal(out.choices[0].finish_reason, "tool_calls")
+  assert.equal(msg.tool_calls.length, 1)
+  assert.equal(msg.content, "记下了。")
+})
+
+test("restoreTextBridgeResponse：流式 SSE 里块尾幻觉标签不进正文帧（issue #41）", async () => {
+  const chunk = (delta, finish = null) =>
+    JSON.stringify({
+      id: "x",
+      object: "chat.completion.chunk",
+      model: "m",
+      choices: [{ index: 0, delta, finish_reason: finish }],
+    })
+  const full =
+    '查清楚了。\n\n<tool_call>{"name":"Bash","arguments":{"command":"ls"}}</tool_call>\n\n</result_removed>'
+  let src = ""
+  for (let i = 0; i < full.length; i += 6) src += `data: ${chunk({ content: full.slice(i, i + 6) })}\n\n`
+  src += `data: ${chunk({}, "stop")}\n\ndata: [DONE]\n\n`
+  const res = new Response(src, { status: 200, headers: { "content-type": "text/event-stream" } })
+  const out = await restoreTextBridgeResponse(res, { wantsStream: true })
+  const text = await out.text()
+  let content = ""
+  const callsFound = []
+  for (const line of text.split("\n")) {
+    if (!line.startsWith("data:")) continue
+    const p = line.slice(5).trim()
+    if (!p || p === "[DONE]") continue
+    const d = JSON.parse(p)
+    const ch = d.choices?.[0]
+    if (typeof ch?.delta?.content === "string") content += ch.delta.content
+    for (const tc of ch?.delta?.tool_calls ?? []) callsFound.push(tc)
+  }
+  assert.equal(callsFound.length, 1)
+  assert.equal(content, "查清楚了。")
+  assert.ok(!content.includes("result_removed"))
+})
+
 test("restoreTextBridgeResponse：流式 SSE 里未闭合 <tool_call> 块也能还原成 tool_calls 帧", async () => {
   const chunk = (delta, finish = null) =>
     JSON.stringify({
