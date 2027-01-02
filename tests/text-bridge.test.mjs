@@ -504,6 +504,36 @@ test("extractTextBridgeCalls：未闭合块尾的幻觉闭合标签同样被吞�
   assert.equal(text, "")
 })
 
+test("extractTextBridgeCalls：属性式块尾的幻觉闭合标签也被吞掉（issue #41）", () => {
+  const src = '<tool_call name="Bash">{"command":"ls"}</tool_call>\n</result_removed>'
+  const { text, calls } = extractTextBridgeCalls(src)
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].name, "Bash")
+  assert.equal(text, "")
+})
+
+test("extractTextBridgeCalls：属性式块（缺 </tool_call>）尾的幻觉标签也吞掉", () => {
+  const src = '<tool_call name="Bash">{"command":"ls"}\n</result_removed>'
+  const { text, calls } = extractTextBridgeCalls(src)
+  assert.equal(calls.length, 1)
+  assert.equal(text, "")
+})
+
+test("extractTextBridgeCalls：块尾连续两个幻觉闭合标签都吞掉", () => {
+  const src = '<tool_call>{"name":"Bash","arguments":{"command":"ls"}}</tool_call>\n</result_removed>\n</other_x>'
+  const { text, calls } = extractTextBridgeCalls(src)
+  assert.equal(calls.length, 1)
+  assert.equal(text, "")
+})
+
+test("extractTextBridgeCalls：属性式块尾标签在正文里有配对开标签时不吞", () => {
+  const src = '<config>\n<tool_call name="Bash">{"command":"ls"}</tool_call>\n</config>'
+  const { text, calls } = extractTextBridgeCalls(src)
+  assert.equal(calls.length, 1)
+  assert.match(text, /<config>/)
+  assert.match(text, /<\/config>/)
+})
+
 test("extractTextBridgeCalls：DSML invoke 块尾的幻觉闭合标签同样被吞掉", () => {
   const src =
     '<|DSML| invoke name="read">\n<|DSML| parameter name="path" string="true">/tmp/a.txt</|DSML| parameter>\n</|DSML| invoke>\n</result_removed>'

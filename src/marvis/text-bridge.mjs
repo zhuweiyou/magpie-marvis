@@ -332,13 +332,15 @@ function stripOrphanCloseTags(text) {
 const ORPHAN_CLOSE_TAIL_RE = /^(?:[ \t]*\r?\n){0,2}[ \t]*<\/([a-z][a-z0-9_]*)[ \t]*>/
 
 function skipOrphanCloseTag(text, pos) {
-  const m = ORPHAN_CLOSE_TAIL_RE.exec(text.slice(pos))
-  if (!m) return pos
-  const name = m[1]
-  const opens = (text.match(new RegExp("<" + name + "(?=[\\s>/])", "g")) ?? []).length
-  const closes = (text.match(new RegExp("</" + name + "[ \\t]*>", "g")) ?? []).length
-  if (closes <= opens) return pos
-  return pos + m[0].length
+  for (;;) {
+    const m = ORPHAN_CLOSE_TAIL_RE.exec(text.slice(pos))
+    if (!m) return pos
+    const name = m[1]
+    const opens = (text.match(new RegExp("<" + name + "(?=[\\s>/])", "g")) ?? []).length
+    const closes = (text.match(new RegExp("</" + name + "[ \\t]*>", "g")) ?? []).length
+    if (closes <= opens) return pos
+    pos += m[0].length
+  }
 }
 
 /**
@@ -384,7 +386,8 @@ function extractAttributeToolBlocks(text, calls, tools) {
     if (closeMatch) consumedEnd += closeMatch[0].length
     out += text.slice(pos, open)
     calls.push({ name, arguments: args })
-    pos = consumedEnd
+    // 块尾紧邻的幻觉闭合标签同样顺手吞掉（issue #41）
+    pos = skipOrphanCloseTag(text, consumedEnd)
     re.lastIndex = pos
   }
   if (pos === 0) return text
