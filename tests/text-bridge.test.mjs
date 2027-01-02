@@ -609,6 +609,30 @@ test("extractTextBridgeCalls：\\u 后不是 4 位 hex 的 Windows 路径按非�
   assert.equal(text, "")
 })
 
+test("extractTextBridgeCalls：JSON 内多吐闭合括号（}}]}],\"name\"）仍能还原（PR #37 实拍）", () => {
+  const realShot = `<tool_call>{"arguments":{"command":"cd C:/demo/worktrees && git checkout --theirs package.json 2>/dev/null; grep '"version"' package.json | head -1; grep -c '<<<<<<<' package.json","description":"取 main 版本解决冲突","run_in_background":false}}]}],"name":"Bash"}</tool_call>`
+  const { text, calls } = extractTextBridgeCalls(realShot)
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].name, "Bash")
+  assert.equal(calls[0].arguments.description, "取 main 版本解决冲突")
+  assert.equal(calls[0].arguments.run_in_background, false)
+  assert.ok(calls[0].arguments.command.includes(`grep '"version"' package.json`))
+  assert.equal(text, "")
+
+  // 字符串内部的 {} / [] 不受影响，只剥外层多余闭合符
+  const withBraces = `<tool_call>{"name":"Bash","arguments":{"command":"awk '{print $1}' | grep '[a-z]'"}}}]</tool_call>`
+  const r2 = extractTextBridgeCalls(withBraces)
+  assert.equal(r2.calls.length, 1)
+  assert.equal(r2.calls[0].arguments.command, "awk '{print $1}' | grep '[a-z]'")
+  assert.equal(r2.text, "")
+
+  // 并排对象不得被误合并成一个调用
+  const adjacent = '<tool_call>{"name":"A","arguments":{}},{"name":"B","arguments":{}}</tool_call>'
+  const r3 = extractTextBridgeCalls(adjacent)
+  assert.equal(r3.calls.length, 0)
+  assert.ok(r3.text.includes('{"name":"A","arguments":{}},{"name":"B","arguments":{}}'))
+})
+
 test("extractTextBridgeCalls：闭合块尾的幻觉闭合标签被吞掉（issue #41）", () => {
   const src = '<tool_call>{"name":"Bash","arguments":{"command":"ls"}}</tool_call>\n\n</result_removed>'
   const { text, calls } = extractTextBridgeCalls(src)

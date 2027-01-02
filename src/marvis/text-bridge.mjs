@@ -435,6 +435,77 @@ function normalizeJsonText(src) {
   return out
 }
 
+/**
+ * 去掉对象 / 数组里多吐出来的闭合括号（字符串内部不动）。
+ * 2027-01-01 实拍（PR #37）：`{"arguments":{...,"run_in_background":false}}]}],"name":"Bash"}`
+ * 在 arguments 闭合与顶层下一个键之间多吐了 `}]}]`。
+ *
+ * 仅在以下两种情况跳过闭合符，避免误合并并排对象或破坏合法结构：
+ * 1. 栈空，或当前闭合符与栈顶类型不匹配（例如栈顶是 `{` 却遇到 `]`）。
+ * 2. 弹出当前 `}` 后栈变空（根对象闭合），但跳过空白与后续连续闭合符后紧跟顶层键 `,"key":`
+ *    （注：`{"a":1},"b":2}` 这类本身非法的输入会据此合并为 `{"a":1,"b":2}`，属可接受取舍；
+ *    `{...},{...}` 逗号后为 `{` 不会被合并）。
+ */
+function stripExtraClosers(src) {
+  let out = ""
+  let inStr = false
+  let esc = false
+  const stack = []
+  for (let i = 0; i < src.length; i += 1) {
+    const ch = src[i]
+    if (inStr) {
+      out += ch
+      if (esc) esc = false
+      else if (ch === "\\") esc = true
+      else if (ch === '"') inStr = false
+      continue
+    }
+    if (ch === '"') {
+      inStr = true
+      out += ch
+      continue
+    }
+    if (ch === "{" || ch === "[") {
+      stack.push(ch)
+      out += ch
+      continue
+    }
+    if (ch === "}" || ch === "]") {
+      const top = stack[stack.length - 1]
+      const matches = (top === "{" && ch === "}") || (top === "[" && ch === "]")
+      if (!matches) continue
+      if (stack.length === 1 && ch === "}") {
+        let j = i + 1
+        while (j < src.length && (/\s/.test(src[j]) || src[j] === "}" || src[j] === "]")) j += 1
+        if (src[j] === ",") {
+          let k = j + 1
+          while (k < src.length && /\s/.test(src[k])) k += 1
+          if (src[k] === '"') {
+            let q = k + 1
+            let qEsc = false
+            while (q < src.length) {
+              if (qEsc) qEsc = false
+              else if (src[q] === "\\") qEsc = true
+              else if (src[q] === '"') break
+              q += 1
+            }
+            if (q < src.length) {
+              let c = q + 1
+              while (c < src.length && /\s/.test(src[c])) c += 1
+              if (src[c] === ":") continue
+            }
+          }
+        }
+      }
+      stack.pop()
+      out += ch
+      continue
+    }
+    out += ch
+  }
+  return out
+}
+
 function debugLog(message) {
   if (String(process.env.MARVIS_TEXT_BRIDGE_DEBUG ?? "").trim() === "1") {
     console.warn(`[marvis-text-bridge] ${message}`)
@@ -443,7 +514,7 @@ function debugLog(message) {
 
 /**
  * 宽松 JSON.parse：原样解析失败后依次试转义归一（非法反斜杠 / 裸控制字符）和
- * 结构容错组合（尾逗号 / 补截断 / 裸引号）。全失败时按
+ * 结构容错组合（尾逗号 / 补截断 / 裸引号 / 多余闭合括号）。全失败时按
  * MARVIS_TEXT_BRIDGE_DEBUG=1 记一行（块长 + 报错），并抛出最后一次错误。
  */
 function parseJsonLoose(src) {
@@ -464,6 +535,9 @@ function parseJsonLoose(src) {
         // 先修裸引号再归一 / 去尾逗号，避免裸引号错位导致内部的 \s / \n 被跳过
         () => stripTrailingCommas(getEscapedNorm()),
         () => stripTrailingCommas(completeTruncatedJson(getEscapedNorm())),
+        // 最后兜底：清理多吐的闭合括号（如 `...false}}]}],"name":"Bash"}`，PR #37）
+        () => stripTrailingCommas(stripExtraClosers(norm)),
+        () => stripTrailingCommas(stripExtraClosers(getEscapedNorm())),
       ]
       let lastErr = first
       for (const repair of repairs) {
@@ -642,6 +716,12 @@ function extractClosedToolBlocks(text, calls, tools) {
         let q = end
         while (q < text.length && /\s/.test(text[q])) q += 1
         if (text.startsWith(TC_CLOSE, q)) close = q
+        else if (!afterQuote(text, open)) {
+          // 多吐闭合括号（PR #37 实拍：`...false}}]}],"name":"Bash"}`）：配平点后不是
+          // </tool_call>，从 end 往后找闭合标签，整段交给 parseJsonLoose 的 stripExtraClosers 修
+          const nextClose = text.indexOf(TC_CLOSE, end)
+          if (nextClose >= 0 && callFromJson(text.slice(p, nextClose), tools)) close = nextClose
+        }
       }
     }
     if (close < 0) {
