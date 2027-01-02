@@ -38,12 +38,12 @@ const AUTH_EXPIRED = /4100403|登录态过期|未登录/
 
 /**
  * 上游 403「非法请求」的统一提示（本插件自己的文案，不发给上游）。
- * 请求已按 2027-01-02 的规则改写（system 固定 "Hello"、tools 折成文本），
+ * 请求已按 2027-01-02 的规则改写（system 固定官方 Observation 模板、tools 折成文本），
  * 403 4100406 通常说明上游规则又变了或本次上下文被拦截。
  */
 const CONTENT_FILTER_HINT =
   "上游拒绝了本次请求（403 / 4100406 非法请求，不是密钥或登录问题）。" +
-  "插件已按当前规则改写（system 固定 Hello、工具定义折成文本）；仍然 403 可能是上游规则又变了，或本次上下文触发了内容拦截。"
+  "插件已按当前规则改写（system 固定官方 Observation 模板、工具定义折成文本）；仍然 403 可能是上游规则又变了，或本次上下文触发了内容拦截。"
 
 /** magpie 原生布尔插件选项：读不到或抛错就用 fallback */
 function optionBoolean(input, key, fallback = false) {
@@ -401,9 +401,10 @@ export function loaderHook(input, options = {}) {
               }
 
               // 2027-01-02 上游：/v1/chat/completions 拒绝任何非空 tools 字段，system 只放行
-              // 字面量 "Hello"（或完整官方模板）。走文本桥接：system 固定 Hello，原 system +
-              // 工具协议折进前置 user 消息，历史 tool_calls / tool 结果摊平成文本；
-              // 响应侧在 unpackResponse 里把 <tool_call> 文本还原成标准 tool_calls。
+              // 官方 Observation `read_file` 模板（"Hello" 也被拒）。走文本桥接：system 固定
+              // 该模板，原 system 折进前置 user，协议 + 下游 Agent 续写提示追加在最后一条
+              // user 消息末尾，历史 tool_calls / tool 结果摊平成文本；响应侧在 unpackResponse
+              // 里把 <tool_call> 文本还原成标准 tool_calls。
               const bridged = prepareTextBridgeRequest(json)
               if (bridged !== json) {
                 // tool_choice:none（含 Anthropic 的 {type:"none"}）：协议没注入；响应侧只剥

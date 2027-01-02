@@ -6,7 +6,8 @@ import { join } from "node:path"
 
 import { loaderHook } from "../src/hooks/loader.mjs"
 import {
-  HELLO_SYSTEM,
+  OBSERVATION_SYSTEM,
+  OBSERVATION_ROLE_PROMPT,
   prepareTextBridgeRequest,
   extractTextBridgeCalls,
   restoreTextBridgeCompletion,
@@ -58,7 +59,7 @@ const TOOL_RUN_CODE = {
 // 请求侧：prepareTextBridgeRequest
 // ---------------------------------------------------------------------------
 
-test("prepareTextBridgeRequest：system 固定 Hello，原 system 折进前置 user", () => {
+test("prepareTextBridgeRequest：system 固定官方 Observation 模板，原 system 折进前置 user", () => {
   const json = {
     model: MODEL,
     messages: [
@@ -69,14 +70,14 @@ test("prepareTextBridgeRequest：system 固定 Hello，原 system 折进前置 u
   const out = prepareTextBridgeRequest(json)
   assert.notEqual(out, json)
   assert.equal(out.messages[0].role, "system")
-  assert.equal(out.messages[0].content, HELLO_SYSTEM)
+  assert.equal(out.messages[0].content, OBSERVATION_SYSTEM)
   assert.equal(out.messages[1].role, "user")
   assert.match(out.messages[1].content, /你是助手/)
-  assert.equal(out.messages[2].content, "你好")
+  assert.equal(out.messages[2].content, "你好\n\n" + OBSERVATION_ROLE_PROMPT)
   assert.equal(out.tools, undefined)
 })
 
-test("prepareTextBridgeRequest：tools 折成协议文本进前置 user，tools / tool_choice 被删", () => {
+test("prepareTextBridgeRequest：tools 折成协议文本追加到最后一条 user，tools / tool_choice 被删", () => {
   const json = {
     model: MODEL,
     messages: [{ role: "user", content: "读文件" }],
@@ -84,14 +85,28 @@ test("prepareTextBridgeRequest：tools 折成协议文本进前置 user，tools 
     tool_choice: "auto",
   }
   const out = prepareTextBridgeRequest(json)
-  assert.equal(out.messages[0].content, HELLO_SYSTEM)
+  assert.equal(out.messages[0].content, OBSERVATION_SYSTEM)
   assert.equal(out.messages[1].role, "user")
+  assert.match(out.messages[1].content, /^读文件\n\n/)
   assert.match(out.messages[1].content, /## Tools \(text bridge\)/)
   assert.match(out.messages[1].content, /- read/)
   assert.match(out.messages[1].content, /parameters: /)
-  assert.equal(out.messages[2].content, "读文件")
+  assert.match(out.messages[1].content, /Observation 压缩器的下游 Agent/)
   assert.equal(out.tools, undefined)
   assert.equal("tool_choice" in out, false)
+})
+
+test("prepareTextBridgeRequest：最后一条不是 user 时，续写提示追加成一条新的 user 消息", () => {
+  const json = {
+    model: MODEL,
+    messages: [
+      { role: "user", content: "你好" },
+      { role: "assistant", content: "你好呀" },
+    ],
+  }
+  const out = prepareTextBridgeRequest(json)
+  assert.deepEqual(out.messages.map((m) => m.role), ["system", "user", "assistant", "user"])
+  assert.equal(out.messages[3].content, OBSERVATION_ROLE_PROMPT)
 })
 
 test("prepareTextBridgeRequest：历史 tool_calls / tool 结果摊平成文本", () => {
@@ -112,14 +127,14 @@ test("prepareTextBridgeRequest：历史 tool_calls / tool 结果摊平成文本"
   const out = prepareTextBridgeRequest(json)
   assert.deepEqual(
     out.messages.map((m) => m.role),
-    ["system", "user", "user", "assistant", "user", "user"],
+    ["system", "user", "assistant", "user", "user"],
   )
-  const assistant = out.messages[3]
+  const assistant = out.messages[2]
   assert.equal(assistant.tool_calls, undefined)
   assert.equal(assistant.content, '<tool_call>{"name":"read","arguments":{"path":"/tmp/a.txt"}}</tool_call>')
-  const toolMsg = out.messages[4]
+  const toolMsg = out.messages[3]
   assert.equal(toolMsg.content, '<tool_result name="read">hello</tool_result>')
-  assert.equal(out.messages[5].content, "继续")
+  assert.match(out.messages[4].content, /^继续\n\n## Tools \(text bridge\)/)
 })
 
 test("prepareTextBridgeRequest：parallel_tool_calls / functions / function_call / stream_options 一并删除", () => {
@@ -148,8 +163,9 @@ test("prepareTextBridgeRequest：tool_choice:none 不注入协议文本，仍删
   }
   const out = prepareTextBridgeRequest(json)
   assert.deepEqual(out.messages.map((m) => m.role), ["system", "user"])
-  assert.equal(out.messages[0].content, HELLO_SYSTEM)
-  assert.equal(out.messages[1].content, "hi")
+  assert.equal(out.messages[0].content, OBSERVATION_SYSTEM)
+  assert.equal(out.messages[1].content, "hi\n\n" + OBSERVATION_ROLE_PROMPT)
+  assert.equal(out.messages[1].content.includes("## Tools (text bridge)"), false)
   assert.equal(out.tools, undefined)
   assert.equal(out.tool_choice, undefined)
 })
@@ -163,7 +179,7 @@ test("prepareTextBridgeRequest：Anthropic 形态 tool_choice:{type:none} 同样
   }
   const out = prepareTextBridgeRequest(json)
   assert.deepEqual(out.messages.map((m) => m.role), ["system", "user"])
-  assert.equal(out.messages[1].content, "hi")
+  assert.equal(out.messages[1].content, "hi\n\n" + OBSERVATION_ROLE_PROMPT)
   assert.equal(out.tools, undefined)
 })
 
@@ -547,7 +563,7 @@ test("prepareTextBridgeRequest：历史 assistant content 里的 </tool_call> �
   const out = prepareTextBridgeRequest(json)
   assert.equal(out.messages[1].content, "hi")
   assert.equal(out.messages[2].content, "好的。")
-  assert.equal(out.messages[3].content, "继续 </tool_call>")
+  assert.equal(out.messages[3].content, "继续 </tool_call>\n\n" + OBSERVATION_ROLE_PROMPT)
 })
 
 // ---------------------------------------------------------------------------
@@ -1863,7 +1879,7 @@ async function withHarness(reply, run, makeBody) {
   }
 }
 
-test("loader：带 tools 的请求——上游收到 system=Hello、协议在 user、无 tools 字段", async () => {
+test("loader：带 tools 的请求——上游收到 system=Observation 模板、协议在 user、无 tools 字段", async () => {
   const toolsBody = () => ({
     model: MODEL,
     messages: [
@@ -1884,10 +1900,10 @@ test("loader：带 tools 的请求——上游收到 system=Hello、协议在 us
       assert.equal(response.status, 200)
       const sent = JSON.parse(calls[0].body)
       assert.equal(sent.messages[0].role, "system")
-      assert.equal(sent.messages[0].content, HELLO_SYSTEM)
-      assert.match(sent.messages[1].content, /## Tools \(text bridge\)/)
+      assert.equal(sent.messages[0].content, OBSERVATION_SYSTEM)
       assert.match(sent.messages[1].content, /自定义 persona/)
-      assert.equal(sent.messages[2].content, "读文件")
+      assert.match(sent.messages[2].content, /^读文件\n\n/)
+      assert.match(sent.messages[2].content, /## Tools \(text bridge\)/)
       assert.equal(sent.tools, undefined)
       assert.equal("tool_choice" in sent, false)
     },
@@ -1923,7 +1939,7 @@ test("loader：tool_choice:none 的带 tools 请求——上游收到无 tools �
       const sent = JSON.parse(calls[0].body)
       assert.equal(sent.tools, undefined)
       assert.equal("tool_choice" in sent, false)
-      assert.equal(sent.messages[0].content, HELLO_SYSTEM)
+      assert.equal(sent.messages[0].content, OBSERVATION_SYSTEM)
       assert.ok(!sent.messages.some((m) => /## Tools \(text bridge\)/.test(String(m.content ?? ""))))
       // 本轮不许调工具：模型漏出的 <tool_call> 块从正文剥掉，但不还原成 tool_calls
       const parsed = await response.json()

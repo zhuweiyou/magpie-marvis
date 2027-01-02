@@ -7,7 +7,7 @@ import { join } from "node:path"
 import { loaderHook } from "../src/hooks/loader.mjs"
 
 // 上游收紧后，任何请求都可能是 403 4100406（非法请求）。
-// 新文案要说清：不是密钥/登录问题，插件已按当前规则改写（system 固定 Hello、工具折文本）。
+// 新文案要说清：不是密钥/登录问题，插件已按当前规则改写（system 固定官方 Observation 模板、工具折文本）。
 const UPSTREAM_403 = () => new Response(JSON.stringify({ code: 4100406, msg: "非法请求" }), {
   status: 403,
   headers: { "content-type": "application/json" },
@@ -41,7 +41,7 @@ async function run403() {
   }
 }
 
-test("403 4100406 的提示：说明不是密钥/登录问题，并提示插件已按 Hello 规则改写", async () => {
+test("403 4100406 的提示：说明不是密钥/登录问题，并提示插件已按 Observation 模板规则改写", async () => {
   const response = await run403()
   assert.equal(response.status, 403)
   const json = await response.json()
@@ -49,5 +49,5 @@ test("403 4100406 的提示：说明不是密钥/登录问题，并提示插件�
   const message = json.error.message
   assert.match(message, /4100406/)
   assert.match(message, /不是密钥或登录问题/)
-  assert.match(message, /Hello/)
+  assert.match(message, /Observation/)
 })
