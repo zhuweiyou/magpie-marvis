@@ -479,7 +479,7 @@ test("prepareTextBridgeRequest：历史 assistant content 里的 </tool_call> �
 
 test("extractTextBridgeCalls：JSON 字符串里的非法反斜杠转义被修复（issue #50 最小复现）", () => {
   const src = String.raw`<tool_call>{"name":"pwsh","arguments":{"command":"cd E:\docs"}}</tool_call>`
-  const { text, calls } = extractTextBridgeCalls(src, [TOOL_BASH])
+  const { text, calls } = extractTextBridgeCalls(src)
   assert.equal(calls.length, 1)
   assert.equal(calls[0].name, "pwsh")
   assert.deepEqual(calls[0].arguments, { command: String.raw`cd E:\docs` })
@@ -494,7 +494,7 @@ test("extractTextBridgeCalls：未闭合块里的正则 \\s 与路径非法转�
     "description": "x"
   }
 }`
-  const { text, calls } = extractTextBridgeCalls(src, [TOOL_BASH])
+  const { text, calls } = extractTextBridgeCalls(src)
   assert.equal(calls.length, 1)
   assert.equal(calls[0].name, "pwsh")
   const cmd = calls[0].arguments.command
@@ -825,6 +825,34 @@ test("extractTextBridgeCalls：奇数裸引号失步兜底（cd \\\"C:/demo/proj
   assert.equal(calls[0].arguments.command, 'cd "C:/demo/proj" && git status')
   assert.equal(calls[0].arguments.description, "inspect")
   assert.equal(text, "")
+})
+
+// ---------------------------------------------------------------------------
+// 工具名白名单（0.20.x filterKnownToolNames，v0.21.0 丢失）
+// ---------------------------------------------------------------------------
+
+test("extractTextBridgeCalls：不在本轮 tools 里的工具名调用被过滤（块也剥掉）", () => {
+  const src = '<tool_call>{"name":"NotExist","arguments":{"command":"ls"}}</tool_call>'
+  const r = extractTextBridgeCalls(src, [TOOL_BASH])
+  assert.equal(r.calls.length, 0)
+  assert.equal(r.text, "")
+  // 不传 tools 不过滤
+  assert.equal(extractTextBridgeCalls(src).calls.length, 1)
+  // 在白名单里的正常保留
+  const ok = '<tool_call>{"name":"Bash","arguments":{"command":"ls"}}</tool_call>'
+  assert.equal(extractTextBridgeCalls(ok, [TOOL_BASH]).calls.length, 1)
+})
+
+test("restoreTextBridgeCompletion：未知工具名被过滤后不生成 tool_calls，块从正文剥掉", () => {
+  const json = {
+    choices: [
+      { message: { content: '前面 <tool_call>{"name":"NotExist","arguments":{}}</tool_call> 后面' }, finish_reason: "stop" },
+    ],
+  }
+  const out = restoreTextBridgeCompletion(json, [TOOL_BASH])
+  assert.equal(out.choices[0].message.tool_calls, undefined)
+  assert.equal(out.choices[0].message.content, "前面  后面")
+  assert.equal(out.choices[0].finish_reason, "stop")
 })
 
 test("extractTextBridgeCalls：闭合块尾的幻觉闭合标签被吞掉（issue #41）", () => {

@@ -1224,6 +1224,23 @@ function extractDsmlInvokes(text, calls) {
 }
 
 /**
+ * 工具名白名单（旧 filterKnownToolNames）：模型可能输出客户端从没声明过的工具名
+ * （上下文残留 / 拼错 / 幻觉）。交回客户端只会变成不可执行的 tool_call，过滤掉
+ * （块已剥掉，不生成 tool_calls）。tools 未传 / 为空时不过滤。
+ */
+function filterKnownToolNames(calls, tools) {
+  if (!calls.length) return calls
+  if (!Array.isArray(tools) || tools.length === 0) return calls
+  const names = new Set()
+  for (const tool of tools) {
+    const fn = toolFunction(tool)
+    if (fn && typeof fn.name === "string" && fn.name.trim() !== "") names.add(fn.name.trim())
+  }
+  if (names.size === 0) return calls
+  return calls.filter((c) => names.has(c.name))
+}
+
+/**
  * Pull tool-call blocks and DSML invoke blocks out of a text reply.
  * @returns {{ text: string, calls: { name: string, arguments: Record<string, unknown> }[] }}
  */
@@ -1243,7 +1260,7 @@ export function extractTextBridgeCalls(input, tools = null) {
 
   text = stripOrphanCloseTags(text)
 
-  return { text: text.replace(/^\s+|\s+$/g, ""), calls }
+  return { text: text.replace(/^\s+|\s+$/g, ""), calls: filterKnownToolNames(calls, tools) }
 }
 
 function openAiToolCalls(calls, startIndex = 0) {
@@ -1272,7 +1289,12 @@ export function restoreTextBridgeCompletion(json, tools = null) {
     if (typeof message.content !== "string") return choice
     if (!hasBridgeMarkers(message.content)) return choice
     const { text, calls } = extractTextBridgeCalls(message.content, tools)
-    if (calls.length === 0) return choice
+    if (calls.length === 0) {
+      // 块被剥掉了但没有可还原的调用（未知工具名被白名单滤掉）：正文按剥后的给
+      if (text === message.content) return choice
+      changed = true
+      return { ...choice, message: { ...message, content: text || null } }
+    }
     changed = true
     const toolCalls = openAiToolCalls(calls).map(({ index: _i, ...rest }) => rest)
     return {
