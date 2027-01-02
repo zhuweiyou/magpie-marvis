@@ -17,7 +17,6 @@ export const HELLO_SYSTEM = "Hello"
 // Built by concatenation so no tool-call tag appears literally in this source file.
 const TC_OPEN = "<tool_" + "call>"
 const TC_CLOSE = "</tool_" + "call>"
-const TC_WORD_OPEN = "<tool_" + "call"
 
 // 标签变体（0.20.x tool-bridge 口径，v0.21.0 重写时丢失）：
 //   开标签 <tool_call>（大小写不敏感）、抖动变体 <tool_xxx_call>、杂交 <tool invoke …>
