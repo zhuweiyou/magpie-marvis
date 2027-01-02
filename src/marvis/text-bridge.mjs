@@ -11,6 +11,21 @@
 // blocks are turned into standard OpenAI tool_calls; everything else passes through untouched.
 
 import { randomUUID } from "node:crypto"
+import {
+  buildParamBlockBridgeText,
+  createParamBlockStreamExtractor,
+  extractParamBlockCalls,
+  formatParamBlockHistoryCall,
+  hasParamBlockMarkers,
+} from "./param-block-bridge.mjs"
+
+function useParamBlockProtocol(options) {
+  if (options?.protocol === "json") return false
+  return (
+    options?.protocol === "param-block" ||
+    String(process.env.MARVIS_TEXT_BRIDGE_PROTOCOL ?? "").trim().toLowerCase() === "param-block"
+  )
+}
 
 export const HELLO_SYSTEM = "Hello"
 
@@ -212,8 +227,10 @@ function forcedToolName(toolChoice) {
 }
 
 /** Protocol + tool catalog text that goes into the leading user message. */
-export function buildToolBridgeText(tools, toolChoice = null) {
-  if (!Array.isArray(tools) || tools.length === 0) return ""
+export function buildToolBridgeText(tools, toolChoice = null, options = {}) {
+  if (useParamBlockProtocol(options)) {
+    return buildParamBlockBridgeText(tools, { toolChoice })
+  }
   const names = tools.map((tool, index) => toolName(tool, index))
   const entries = tools.map((tool, index) => {
     const name = names[index]
@@ -282,15 +299,18 @@ function stripLegacyBridgePromptsFromContent(content) {
  * Rewrite a chat-completions request body for the text bridge.
  * Returns the same object when nothing applies (no messages array).
  */
-export function prepareTextBridgeRequest(json) {
+export function prepareTextBridgeRequest(json, options = {}) {
   if (!json || typeof json !== "object" || Array.isArray(json)) return json
   if (!Array.isArray(json.messages)) return json
 
+  const paramBlockMode = useParamBlockProtocol(options)
   const tools = Array.isArray(json.tools) ? json.tools : []
   // tool_choice:"none"（OpenAI 字符串形态）或 {type:"none"}（Anthropic 形态）都是「本轮不许调工具」
   const toolDisabled = json.tool_choice === "none" || json.tool_choice?.type === "none"
-  const bridgeText = tools.length > 0 && !toolDisabled ? buildToolBridgeText(tools, json.tool_choice) : ""
-
+  const bridgeText =
+    tools.length > 0 && !toolDisabled
+      ? buildToolBridgeText(tools, json.tool_choice, paramBlockMode ? { protocol: "param-block" } : {})
+      : ""
   const systemTexts = []
   const rest = []
   for (const message of json.messages) {
@@ -340,7 +360,11 @@ export function prepareTextBridgeRequest(json) {
         }
         if (args === undefined || args === null) args = {}
         if (typeof call.id === "string" && call.id !== "") callNames.set(call.id, name)
-        blocks.push(TC_OPEN + JSON.stringify({ name, arguments: args }) + TC_CLOSE)
+        blocks.push(
+          paramBlockMode
+            ? formatParamBlockHistoryCall(name, args)
+            : TC_OPEN + JSON.stringify({ name, arguments: args }) + TC_CLOSE,
+        )
       }
       const parts = [textOf(message.content).trim(), ...blocks].filter(Boolean)
       const clone = { ...message }
@@ -1683,9 +1707,14 @@ function extractLooseParameterCalls(text, calls, tools) {
  * Pull tool-call blocks and DSML invoke blocks out of a text reply.
  * @returns {{ text: string, calls: { name: string, arguments: Record<string, unknown> }[] }}
  */
-export function extractTextBridgeCalls(input, tools = null) {
+export function extractTextBridgeCalls(input, tools = null, options = {}) {
   const original = String(input ?? "")
   let text = original
+  if (useParamBlockProtocol(options)) {
+    const paramParsed = extractParamBlockCalls(text, tools)
+    if (paramParsed.calls.length > 0) return paramParsed
+    // Parse-side fallback: recover legacy JSON / DSML / attribute tool calls if the model drifts back.
+  }
   const calls = []
 
   text = extractAttributeToolBlocks(text, calls, tools)
@@ -1733,6 +1762,7 @@ function openAiToolCalls(calls, startIndex = 0) {
 function hasBridgeMarkers(text) {
   const trimmed = typeof text === "string" ? text.trim() : ""
   return (
+    hasParamBlockMarkers(text) ||
     TOOL_OPEN_ONE_RE.test(text) ||
     /DSML/i.test(text) ||
     text.includes("｜") ||
@@ -1742,7 +1772,8 @@ function hasBridgeMarkers(text) {
 }
 
 /** Non-stream completion: rewrite content into text + tool_calls when bridge blocks are found. */
-export function restoreTextBridgeCompletion(json, tools = null, { dropCalls = false } = {}) {
+export function restoreTextBridgeCompletion(json, tools = null, options = {}) {
+  const dropCalls = options?.dropCalls === true
   if (!json || typeof json !== "object" || !Array.isArray(json.choices)) return json
   let changed = false
   const choices = json.choices.map((choice) => {
@@ -1750,7 +1781,7 @@ export function restoreTextBridgeCompletion(json, tools = null, { dropCalls = fa
     if (!message || typeof message !== "object") return choice
     if (typeof message.content !== "string") return choice
     if (!hasBridgeMarkers(message.content)) return choice
-    const { text, calls } = extractTextBridgeCalls(message.content, tools)
+    const { text, calls } = extractTextBridgeCalls(message.content, tools, options)
     if (dropCalls || calls.length === 0) {
       // dropCalls：tool_choice:"none" 时块只从正文剥掉，不生成 tool_calls（finish_reason 保持原样）；
       // 或者块被剥掉了但没有可还原的调用（未知工具名被白名单滤掉）：正文按剥后的给
@@ -2384,6 +2415,7 @@ function createMidTextExtractor(tools) {
 
 export function restoreTextBridgeSseStream(body, tools = null, options = {}) {
   const dropCalls = options.dropCalls === true
+  const paramBlockMode = useParamBlockProtocol(options)
   const decoder = new TextDecoder()
   const encoder = new TextEncoder()
   let buffer = ""
@@ -2403,7 +2435,7 @@ export function restoreTextBridgeSseStream(body, tools = null, options = {}) {
     const frames = []
     if (st.mode === "undecided") {
       // 整段还在开头缓冲：按整段解析（tool_calls / 文本一次补齐）
-      const { text, calls } = extractTextBridgeCalls(st.buffer, tools)
+      const { text, calls } = extractTextBridgeCalls(st.buffer, tools, options)
       const finishReason = st.finishSeen ?? "stop"
       if (calls.length > 0 && !dropCalls) {
         if (text) frames.push(frame(chunk, choice, { content: text }, null))
@@ -2471,12 +2503,15 @@ export function restoreTextBridgeSseStream(body, tools = null, options = {}) {
         if (st.mode === "undecided") {
           st.buffer += piece
           if (st.buffer.trim() === "") {
-            // 只有空白：还没法定
-          } else if (looksLikeToolCallStart(st.buffer)) {
+          } else if (looksLikeToolCallStart(st.buffer) || (paramBlockMode && st.buffer.trimStart().startsWith("<"))) {
             // 疑似工具调用开头：继续缓冲
           } else {
             st.mode = "stream"
-            st.mid = createMidTextExtractor(tools)
+            st.mid = paramBlockMode
+              ? createParamBlockStreamExtractor(tools, {
+                  fallbackExtract: (s) => extractTextBridgeCalls(s, tools, { protocol: "json" }),
+                })
+              : createMidTextExtractor(tools)
             outText = st.mid.push(st.buffer)
             st.buffer = ""
             if (st.mid.hasResult()) outCalls = st.mid.take().calls
@@ -2585,10 +2620,9 @@ export function restoreTextBridgeSseStream(body, tools = null, options = {}) {
     }),
   )
 }
-
-
-export async function restoreTextBridgeResponse(res, { wantsStream = false, tools = null, dropCalls = false } = {}) {
+export async function restoreTextBridgeResponse(res, { wantsStream = false, tools = null, dropCalls = false, protocol = null } = {}) {
   if (!res || !res.body) return res
+  const bridgeOpts = protocol ? { dropCalls, protocol } : { dropCalls }
   const contentType = res.headers.get("content-type") ?? ""
   const looksSse =
     /event-stream/i.test(contentType) ||
@@ -2600,7 +2634,7 @@ export async function restoreTextBridgeResponse(res, { wantsStream = false, tool
     if (!/event-stream/i.test(headers.get("content-type") ?? "")) {
       headers.set("content-type", "text/event-stream; charset=utf-8")
     }
-    return new Response(restoreTextBridgeSseStream(res.body, tools, { dropCalls }), {
+    return new Response(restoreTextBridgeSseStream(res.body, tools, bridgeOpts), {
       status: res.status,
       statusText: res.statusText,
       headers,
@@ -2619,7 +2653,7 @@ export async function restoreTextBridgeResponse(res, { wantsStream = false, tool
   } catch {
     return res
   }
-  const restored = restoreTextBridgeCompletion(json, tools, { dropCalls })
+  const restored = restoreTextBridgeCompletion(json, tools, bridgeOpts)
   if (restored === json) return res
   const headers = new Headers(res.headers)
   headers.delete("content-length")

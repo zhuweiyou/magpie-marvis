@@ -321,10 +321,10 @@ export function loaderHook(input, options = {}) {
           if (bridgedThisRequest || dropToolCallsThisRequest) {
             out = await restoreTextBridgeResponse(res, {
               wantsStream: requestJson?.stream === true,
-              // 无 name 块要按本轮 tools 的 schema 唯一匹配推断工具名
               tools: requestJson?.tools,
               // tool_choice:"none"：模型仍可能吐工具块，从正文剥掉但绝不还原成可执行 tool_calls
               dropCalls: dropToolCallsThisRequest && !bridgedThisRequest,
+              protocol: bridgeProtocol,
             })
           }
           const ct = out.headers.get("content-type") ?? ""
@@ -347,6 +347,10 @@ export function loaderHook(input, options = {}) {
         let bridgedThisRequest = false
         /** tool_choice:"none"：不注入协议、响应只剥漏出的工具块，不生成 tool_calls */
         let dropToolCallsThisRequest = false
+        const bridgeProtocol =
+          String(process.env.MARVIS_TEXT_BRIDGE_PROTOCOL ?? "").trim().toLowerCase() === "json"
+            ? "json"
+            : "param-block"
         if (typeof body === "string") {
           let json = null
           try {
@@ -404,7 +408,10 @@ export function loaderHook(input, options = {}) {
               // 字面量 "Hello"（或完整官方模板）。走文本桥接：system 固定 Hello，原 system +
               // 工具协议折进前置 user 消息，历史 tool_calls / tool 结果摊平成文本；
               // 响应侧在 unpackResponse 里把 <tool_call> 文本还原成标准 tool_calls。
-              const bridged = prepareTextBridgeRequest(json)
+              const bridged = prepareTextBridgeRequest(
+                json,
+                bridgeProtocol === "param-block" ? { protocol: "param-block" } : {},
+              )
               if (bridged !== json) {
                 // tool_choice:none（含 Anthropic 的 {type:"none"}）：协议没注入；响应侧只剥
                 // 漏出的工具块、不生成 tool_calls——否则把「本轮不许调工具」改写成「可以调」
