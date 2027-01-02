@@ -324,6 +324,56 @@ function stripOrphanCloseTags(text) {
 }
 
 /**
+ * 属性式开标签：<tool_call name="Bash">{"command":…}</tool_call>（2027-01-02 实拍：
+ * 模型把工具名写进开标签属性、参数直接是 JSON 对象，还常缺 </tool_call>）。
+ * 工具名取 name 属性；没有 name 时按本轮 tools 的 schema 唯一匹配推断。
+ */
+function extractAttributeToolBlocks(text, calls, tools) {
+  if (!text.includes("<tool_call")) return text
+  let out = ""
+  let pos = 0
+  const re = /<tool_call\s+([^<>]*)>/gi
+  let m
+  while ((m = re.exec(text))) {
+    const open = m.index
+    const attrs = m[1]
+    let p = open + m[0].length
+    while (p < text.length && /\s/.test(text[p])) p += 1
+    if (text[p] !== "{" || afterQuote(text, open)) continue
+    const end = scanJsonObjectEnd(text, p)
+    const truncated = end < 0
+    const candidate = truncated ? text.slice(p) : text.slice(p, end)
+    let args = null
+    try {
+      args = JSON.parse(candidate)
+    } catch {
+      /* fall through */
+    }
+    if ((!args || typeof args !== "object" || Array.isArray(args)) && truncated) {
+      try {
+        args = JSON.parse(completeTruncatedJson(candidate.replace(DSML_ANY_TAG_RE, "")))
+      } catch {
+        /* ignore */
+      }
+    }
+    if (!args || typeof args !== "object" || Array.isArray(args)) continue
+    args = unwrapArgumentShell(args)
+    let name = attrValue(attrs, "name").trim()
+    if (!name) name = inferToolName(args, tools) || ""
+    if (!name) continue
+    let consumedEnd = truncated ? text.length : end
+    const closeMatch = /^\s*<\/tool_call\s*>/i.exec(text.slice(consumedEnd))
+    if (closeMatch) consumedEnd += closeMatch[0].length
+    out += text.slice(pos, open)
+    calls.push({ name, arguments: args })
+    pos = consumedEnd
+    re.lastIndex = pos
+  }
+  if (pos === 0) return text
+  return out + text.slice(pos)
+}
+
+/**
  * 抽取闭合的 <tool_call>...</tool_call> 块。
  * 正文里可能先出现 <tool_call> 字样（2027-01-02 实拍：引用提交标题「未闭合 <tool_call> 块…」），
  * 不能用惰性正则一把匹配——第一次匹配会把后面真正的块一起吞掉。这里逐个开标签尝试：
@@ -493,6 +543,8 @@ function extractUnclosedToolBlocks(text, calls, tools) {
 export function extractTextBridgeCalls(input, tools = null) {
   let text = String(input ?? "")
   const calls = []
+
+  text = extractAttributeToolBlocks(text, calls, tools)
 
   text = extractClosedToolBlocks(text, calls, tools)
 
