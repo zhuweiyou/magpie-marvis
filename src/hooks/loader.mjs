@@ -317,11 +317,13 @@ export function loaderHook(input, options = {}) {
          */
         const unpackResponse = async (res) => {
           let out = res
-          if (bridgedThisRequest) {
+          if (bridgedThisRequest || dropToolCallsThisRequest) {
             out = await restoreTextBridgeResponse(res, {
               wantsStream: requestJson?.stream === true,
               // 无 name 块要按本轮 tools 的 schema 唯一匹配推断工具名
               tools: requestJson?.tools,
+              // tool_choice:"none"：模型仍可能吐工具块，从正文剥掉但绝不还原成可执行 tool_calls
+              dropCalls: dropToolCallsThisRequest && !bridgedThisRequest,
             })
           }
           const ct = out.headers.get("content-type") ?? ""
@@ -342,6 +344,8 @@ export function loaderHook(input, options = {}) {
         let requestJson = null
         /** 本次请求是否走了文本桥接（tools 已摊平，响应需要解析还原） */
         let bridgedThisRequest = false
+        /** tool_choice:"none"：不注入协议、响应只剥漏出的工具块，不生成 tool_calls */
+        let dropToolCallsThisRequest = false
         if (typeof body === "string") {
           let json = null
           try {
@@ -401,11 +405,13 @@ export function loaderHook(input, options = {}) {
               // 响应侧在 unpackResponse 里把 <tool_call> 文本还原成标准 tool_calls。
               const bridged = prepareTextBridgeRequest(json)
               if (bridged !== json) {
-                // tool_choice:none（含 Anthropic 的 {type:"none"}）：协议没注入，响应也不还原 calls，
-                // 否则把「本轮不许调工具」改写成「可以调」
+                // tool_choice:none（含 Anthropic 的 {type:"none"}）：协议没注入；响应侧只剥
+                // 漏出的工具块、不生成 tool_calls——否则把「本轮不许调工具」改写成「可以调」
                 const toolChoice = json.tool_choice
                 const toolDisabled = toolChoice === "none" || toolChoice?.type === "none"
-                if (Array.isArray(json.tools) && json.tools.length > 0 && !toolDisabled) bridgedThisRequest = true
+                const hasTools = Array.isArray(json.tools) && json.tools.length > 0
+                if (hasTools && !toolDisabled) bridgedThisRequest = true
+                else if (hasTools && toolDisabled) dropToolCallsThisRequest = true
                 json = bridged
                 changed = true
               }

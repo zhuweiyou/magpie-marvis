@@ -369,6 +369,9 @@ export function prepareTextBridgeRequest(json) {
   const intro = [bridgeText, systemTexts.join("\n\n")].filter(Boolean).join("\n\n")
   const messages = [{ role: "system", content: HELLO_SYSTEM }]
   if (intro) messages.push({ role: "user", content: intro })
+  // 有意不合并连续 user：新协议每轮固定在前置 user 里放协议/原 system，历史首条若本身是
+  // user 就会出现连续 user；2027-01-02 实测 magpie 网关/上游接受（0.20.x 的连续 user 合并
+  // 是有后端挑才加的，跑通前不做，见项目记忆）。若真遇到挑后端模型再恢复合并。
   messages.push(...flat)
 
   const out = { ...json, messages }
@@ -1671,7 +1674,7 @@ function hasBridgeMarkers(text) {
 }
 
 /** Non-stream completion: rewrite content into text + tool_calls when bridge blocks are found. */
-export function restoreTextBridgeCompletion(json, tools = null) {
+export function restoreTextBridgeCompletion(json, tools = null, { dropCalls = false } = {}) {
   if (!json || typeof json !== "object" || !Array.isArray(json.choices)) return json
   let changed = false
   const choices = json.choices.map((choice) => {
@@ -1680,8 +1683,9 @@ export function restoreTextBridgeCompletion(json, tools = null) {
     if (typeof message.content !== "string") return choice
     if (!hasBridgeMarkers(message.content)) return choice
     const { text, calls } = extractTextBridgeCalls(message.content, tools)
-    if (calls.length === 0) {
-      // 块被剥掉了但没有可还原的调用（未知工具名被白名单滤掉）：正文按剥后的给
+    if (dropCalls || calls.length === 0) {
+      // dropCalls：tool_choice:"none" 时块只从正文剥掉，不生成 tool_calls（finish_reason 保持原样）；
+      // 或者块被剥掉了但没有可还原的调用（未知工具名被白名单滤掉）：正文按剥后的给
       if (text === message.content) return choice
       changed = true
       return { ...choice, message: { ...message, content: text || null } }
@@ -2310,7 +2314,8 @@ function createMidTextExtractor(tools) {
   }
 }
 
-export function restoreTextBridgeSseStream(body, tools = null) {
+export function restoreTextBridgeSseStream(body, tools = null, options = {}) {
+  const dropCalls = options.dropCalls === true
   const decoder = new TextDecoder()
   const encoder = new TextEncoder()
   let buffer = ""
@@ -2332,7 +2337,7 @@ export function restoreTextBridgeSseStream(body, tools = null) {
       // 整段还在开头缓冲：按整段解析（tool_calls / 文本一次补齐）
       const { text, calls } = extractTextBridgeCalls(st.buffer, tools)
       const finishReason = st.finishSeen ?? "stop"
-      if (calls.length > 0) {
+      if (calls.length > 0 && !dropCalls) {
         if (text) frames.push(frame(chunk, choice, { content: text }, null))
         frames.push(frame(chunk, choice, { tool_calls: openAiToolCalls(calls) }, null))
         frames.push(frame(chunk, choice, {}, "tool_calls"))
@@ -2348,7 +2353,7 @@ export function restoreTextBridgeSseStream(body, tools = null) {
     st.tailWs = ""
     if (st.mid.hasResult()) {
       const { calls } = st.mid.take()
-      if (calls.length > 0) {
+      if (calls.length > 0 && !dropCalls) {
         frames.push(frame(chunk, choice, { tool_calls: openAiToolCalls(calls, st.emittedCalls) }, null))
         st.emittedCalls += calls.length
       }
@@ -2417,7 +2422,7 @@ export function restoreTextBridgeSseStream(body, tools = null) {
       if (outText !== "" && st) outText = trimOutgoing(st, outText)
       const deltaOut = { ...restDelta }
       if (outText !== "") deltaOut.content = outText
-      if (outCalls.length > 0 && st) {
+      if (outCalls.length > 0 && st && !dropCalls) {
         deltaOut.tool_calls = openAiToolCalls(outCalls, st.emittedCalls)
         st.emittedCalls += outCalls.length
       }
@@ -2514,7 +2519,7 @@ export function restoreTextBridgeSseStream(body, tools = null) {
 }
 
 
-export async function restoreTextBridgeResponse(res, { wantsStream = false, tools = null } = {}) {
+export async function restoreTextBridgeResponse(res, { wantsStream = false, tools = null, dropCalls = false } = {}) {
   if (!res || !res.body) return res
   const contentType = res.headers.get("content-type") ?? ""
   const looksSse =
@@ -2527,7 +2532,7 @@ export async function restoreTextBridgeResponse(res, { wantsStream = false, tool
     if (!/event-stream/i.test(headers.get("content-type") ?? "")) {
       headers.set("content-type", "text/event-stream; charset=utf-8")
     }
-    return new Response(restoreTextBridgeSseStream(res.body, tools), {
+    return new Response(restoreTextBridgeSseStream(res.body, tools, { dropCalls }), {
       status: res.status,
       statusText: res.statusText,
       headers,
@@ -2546,7 +2551,7 @@ export async function restoreTextBridgeResponse(res, { wantsStream = false, tool
   } catch {
     return res
   }
-  const restored = restoreTextBridgeCompletion(json, tools)
+  const restored = restoreTextBridgeCompletion(json, tools, { dropCalls })
   if (restored === json) return res
   const headers = new Headers(res.headers)
   headers.delete("content-length")

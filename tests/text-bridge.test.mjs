@@ -1442,6 +1442,27 @@ test("restoreTextBridgeCompletion：普通文本不改写（返回同一对象�
   assert.equal(restoreTextBridgeCompletion(json), json)
 })
 
+test("restoreTextBridgeCompletion：dropCalls 只剥工具块、不生成 tool_calls，finish_reason 不变", () => {
+  const json = {
+    choices: [
+      {
+        index: 0,
+        finish_reason: "stop",
+        message: {
+          role: "assistant",
+          content: '好的\n<tool_call>{"name":"read","arguments":{"path":"/tmp/a.txt"}}</tool_call>',
+        },
+      },
+    ],
+  }
+  const out = restoreTextBridgeCompletion(json, [TOOL_READ], { dropCalls: true })
+  assert.notEqual(out, json)
+  const choice = out.choices[0]
+  assert.equal(choice.finish_reason, "stop")
+  assert.equal(choice.message.tool_calls, undefined)
+  assert.equal(choice.message.content, "好的")
+})
+
 test("restoreTextBridgeResponse：流式 SSE 把 <tool_call> 正文还原成 tool_calls 帧", async () => {
   const chunk = (delta, finish = null) =>
     JSON.stringify({
@@ -1780,7 +1801,7 @@ test("loader：带 tools 的请求——上游收到 system=Hello、协议在 us
   )
 })
 
-test("loader：tool_choice:none 的带 tools 请求——上游收到无 tools 无协议，响应里的 <tool_call> 文本不还原", async () => {
+test("loader：tool_choice:none 的带 tools 请求——上游收到无 tools 无协议，响应里的 <tool_call> 块被剥掉且不还原", async () => {
   const toolsBody = () => ({
     model: MODEL,
     messages: [{ role: "user", content: "读文件" }],
@@ -1810,11 +1831,59 @@ test("loader：tool_choice:none 的带 tools 请求——上游收到无 tools �
       assert.equal("tool_choice" in sent, false)
       assert.equal(sent.messages[0].content, HELLO_SYSTEM)
       assert.ok(!sent.messages.some((m) => /## Tools \(text bridge\)/.test(String(m.content ?? ""))))
-      // 本轮不许调工具：响应里的 <tool_call> 文本原样保留，不还原成 tool_calls
+      // 本轮不许调工具：模型漏出的 <tool_call> 块从正文剥掉，但不还原成 tool_calls
       const parsed = await response.json()
       const msg = parsed.choices[0].message
       assert.equal(msg.tool_calls, undefined)
-      assert.match(String(msg.content), /<tool_call>/)
+      assert.equal(msg.content, null)
+      assert.equal(parsed.choices[0].finish_reason, "stop")
+    },
+    toolsBody,
+  )
+})
+
+test("loader：tool_choice:none 的流式响应——漏出的工具块被吞掉但不产出 tool_calls 帧", async () => {
+  const toolsBody = () => ({
+    model: MODEL,
+    messages: [{ role: "user", content: "hi" }],
+    tools: [TOOL_READ],
+    tool_choice: "none",
+    stream: true,
+  })
+  const chunk = (delta, finish = null) => ({
+    id: "x",
+    object: "chat.completion.chunk",
+    model: "m",
+    choices: [{ index: 0, delta, finish_reason: finish }],
+  })
+  const full = '好的。<tool_call>{"name":"read","arguments":{"path":"/tmp/a.txt"}}</tool_call>'
+  let src = ""
+  for (let i = 0; i < full.length; i += 6) src += `data: ${JSON.stringify(chunk({ content: full.slice(i, i + 6) }))}\n\n`
+  src += `data: ${JSON.stringify(chunk({}, "stop"))}\n\ndata: [DONE]\n\n`
+  await withHarness(
+    () => new Response(src, { status: 200, headers: { "content-type": "text/event-stream" } }),
+    async ({ response, calls }) => {
+      assert.equal(response.status, 200)
+      const sent = JSON.parse(calls[0].body)
+      assert.equal(sent.tools, undefined)
+      assert.ok(!sent.messages.some((m) => /## Tools \(text bridge\)/.test(String(m.content ?? ""))))
+      const text = await response.text()
+      const callsFound = []
+      let finish = null
+      let content = ""
+      for (const line of text.split("\n")) {
+        if (!line.startsWith("data:")) continue
+        const p = line.slice(5).trim()
+        if (!p || p === "[DONE]") continue
+        const d = JSON.parse(p)
+        const ch = d.choices?.[0]
+        if (ch?.finish_reason) finish = ch.finish_reason
+        if (typeof ch?.delta?.content === "string") content += ch.delta.content
+        for (const tc of ch?.delta?.tool_calls ?? []) callsFound.push(tc)
+      }
+      assert.equal(callsFound.length, 0)
+      assert.equal(finish, "stop")
+      assert.equal(content, "好的。")
     },
     toolsBody,
   )
