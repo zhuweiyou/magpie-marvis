@@ -995,9 +995,42 @@ function callFromJson(inner, tools, compactTag) {
  * 开标签时视为引用，不解析；正文里正常的调用块前面是换行 / 空白 / 标点，不受影响。
  */
 function afterQuote(text, pos) {
-  if (/^<toolcall\b/i.test(text.slice(pos, pos + 10)) && ((text.slice(0, pos).match(/```|~~~/g) ?? []).length % 2)) return true
-  const ch = text[pos - 1]
-  return ch === "'" || ch === '"' || ch === "`" || /[“‘「『]/.test(ch ?? "")
+  if (/^<toolcall\b/i.test(text.slice(pos, pos + 10))) {
+    const context = createLiteralContext()
+    context.push(text.slice(0, pos))
+    return context.quoted()
+  }
+  return /['"`“‘「『]/.test(text[pos - 1] ?? "")
+}
+
+// 流式分片可能切在 Markdown 分隔符中间。等连续符号结束再判断，
+// 以免较短的示例围栏关闭外层较长的围栏。
+function createLiteralContext() {
+  let delimiter = ""
+  let pending = ""
+  let quote = false
+  function finishRun() {
+    if (!pending) return
+    if (!delimiter) {
+      if (pending[0] === "`" || pending.length >= 3) delimiter = pending
+    } else if (pending === delimiter) {
+      delimiter = ""
+    }
+    pending = ""
+  }
+  return {
+    push(text) {
+      for (const ch of text) {
+        if (ch !== pending[0]) finishRun()
+        if (ch === "`" || ch === "~") pending += ch
+        if (ch !== " " && ch !== "\t") quote = /['"“‘「『]/.test(ch)
+      }
+    },
+    quoted() {
+      finishRun()
+      return quote || !!delimiter
+    },
+  }
 }
 
 /**
@@ -1672,6 +1705,62 @@ function filterKnownToolNames(calls, tools) {
 
 const LOOSE_PARAM_RE = /<parameter\b([^<>]*)>([\s\S]*?)<\/parameter\s*>/gi
 
+const XML_INVOKE_OPEN = /<invoke\s+name\s*=\s*(?:"[^"<>]+"|'[^'<>]+')\s*>/i
+const XML_INVOKE_CLOSE = /<\/invoke\s*>/i
+const XML_INVOKE_PREFIX = /^<i(?:n(?:v(?:o(?:k(?:e(?:\s[^<>]*)?)?)?)?)?)?$/i
+
+// 只接受本轮声明的工具和完整参数列表。缺少开标签的片段无法确认工具身份。
+function parseXmlInvoke(open, body, tools) {
+  const name = attrValue(open, "name")
+  const candidates = tools.filter((tool) => toolFunction(tool)?.name === name)
+  if (candidates.length !== 1) return null
+  const schema = toolSchema(candidates[0])
+  const wrapped = /^\s*<arguments>\s*([\s\S]*?)\s*<\/arguments>\s*$/i.exec(body)
+  const params = wrapped ? wrapped[1] : body
+  const args = Object.create(null)
+  let end = 0
+  for (const match of params.matchAll(LOOSE_PARAM_RE)) {
+    if (params.slice(end, match.index).trim() || /<parameter\b/i.test(match[2])) return null
+    if (!/^\s*name\s*=\s*(?:"[^"]+"|'[^']+')\s*$/i.test(match[1])) return null
+    const key = attrValue(match[1], "name")
+    if (!key || Object.hasOwn(args, key) || !Object.hasOwn(schema.properties ?? {}, key)) return null
+    const type = schema.properties[key]?.type
+    const value = type === "string" ? match[2] : coerceDsmlValue(match[2], "", type)
+    if (type === "integer" && !Number.isSafeInteger(value)) return null
+    if (type === "number" && !Number.isFinite(value)) return null
+    if (type === "boolean" && typeof value !== "boolean") return null
+    if (type === "array" && !Array.isArray(value)) return null
+    if (type === "object" && (!value || typeof value !== "object" || Array.isArray(value))) return null
+    args[key] = value
+    end = match.index + match[0].length
+  }
+  if (!end || params.slice(end).trim()) return null
+  if (schema.required?.some((key) => !Object.hasOwn(args, key))) return null
+  return { name, arguments: { ...args } }
+}
+
+function extractXmlInvokes(text, calls, tools) {
+  const context = createLiteralContext()
+  let rest = ""
+  let pos = 0
+  for (;;) {
+    const open = XML_INVOKE_OPEN.exec(text.slice(pos))
+    if (!open) return rest + extractLooseParameterCalls(text.slice(pos), calls, tools)
+    const start = pos + open.index
+    context.push(text.slice(pos, start))
+    rest += extractLooseParameterCalls(text.slice(pos, start), calls, tools)
+    const bodyStart = start + open[0].length
+    const close = XML_INVOKE_CLOSE.exec(text.slice(bodyStart))
+    if (!close) return rest + text.slice(start)
+    const bodyEnd = bodyStart + close.index
+    pos = bodyEnd + close[0].length
+    const call = context.quoted() ? null : parseXmlInvoke(open[0], text.slice(bodyStart, bodyEnd), tools)
+    context.push(">")
+    if (call) calls.push(call)
+    else rest += text.slice(start, pos)
+  }
+}
+
 /**
  * 无外层壳的裸 <parameter> 参数块兜底（issue #54 实拍 2）：
  * 模型直接吐 `<parameter name="arguments">{...}</parameter> <parameter name="name">Read</parameter>`
@@ -1759,7 +1848,7 @@ export function extractTextBridgeCalls(input, tools = null) {
 
   text = extractDsmlInvokes(text, calls, tools)
 
-  text = extractLooseParameterCalls(text, calls, tools)
+  text = extractXmlInvokes(text, calls, tools ?? [])
 
   text = text.replace(DSML_ANY_TAG_RE, "")
 
@@ -2001,6 +2090,8 @@ function findLooseParamOpen(window) {
 function createMidTextExtractor(tools) {
   let window = "" // 嗅探窗口：攒着可能构成标记的字符
   let inside = false // 正在收集块内部（开标记已确认，还没见到闭合标记）
+  const context = createLiteralContext()
+  let xmlInvoke = false
   let dsml = false // inside 时：当前块是 DSML invoke（整段交给 extractTextBridgeCalls）
   let classic = false // inside 时：经典原生格式（«» 载荷），闭标记是 <｜tool▁call▁end｜>
   let looseParam = false // inside 时：裸 <parameter> 参数块组（issue #54）
@@ -2011,9 +2102,7 @@ function createMidTextExtractor(tools) {
   const seenOpenTags = new Set()
   let openTagTail = ""
   let followsQuote = false
-  let inCodeFence = false
-  let fenceTail = ""
-  const quotedToolBlock = () => followsQuote || (inCodeFence && /^<toolcall\b/i.test(openTagRaw))
+  const quotedToolBlock = () => /^<toolcall\b/i.test(openTagRaw) ? context.quoted() : followsQuote
   /** @type {Array<{name:string, arguments:object}>} 已完整闭合的块，按出现顺序累积 */
   const results = []
   let orphanTail = false // 刚成功还原一块：块尾的幻觉闭合标签顺手吞掉（issue #41）
@@ -2021,10 +2110,7 @@ function createMidTextExtractor(tools) {
   const recordSeenOpenTags = (text) => {
     if (!text) return
     followsQuote = afterQuote(text, text.length)
-    const segment = fenceTail + text
-    if ((segment.match(/```|~~~/g) ?? []).length % 2) inCodeFence = !inCodeFence
-    const run = segment.match(/(?:`+|~+)$/)?.[0] ?? ""
-    fenceTail = run.slice(0, run.length % 3)
+    context.push(text)
     const combined = openTagTail + text
     if (combined.includes("<")) {
       const re = /<([a-z][a-z0-9_-]*)(?=[\s>])/gi
@@ -2072,7 +2158,9 @@ function createMidTextExtractor(tools) {
 
   /** DSML 块闭合后的收尾：解析、累积、复位；返回剥掉标记后的残余正文 */
   const closeDsmlBlock = () => {
-    const parsed = extractTextBridgeCalls(block, tools)
+    const parsed = xmlInvoke && context.quoted() ? { calls: [], text: block } : extractTextBridgeCalls(block, tools)
+    if (xmlInvoke) context.push(">")
+    xmlInvoke = false
     results.push(...parsed.calls)
     if (parsed.calls.length > 0) orphanTail = true
     block = ""
@@ -2165,9 +2253,10 @@ function createMidTextExtractor(tools) {
         return ""
       }
       if (dsml) {
-        const close = block.search(DSML_BLOCK_CLOSE_RE)
+        const closeRe = xmlInvoke ? XML_INVOKE_CLOSE : DSML_BLOCK_CLOSE_RE
+        const close = block.search(closeRe)
         if (close >= 0) {
-          const match = block.match(DSML_BLOCK_CLOSE_RE)[0]
+          const match = block.match(closeRe)[0]
           const after = block.slice(close + match.length)
           block = block.slice(0, close + match.length)
           return closeDsmlBlock() + feed(after)
@@ -2221,6 +2310,18 @@ function createMidTextExtractor(tools) {
       } else if (openParam >= 0) {
         kind = "param"
         idx = openParam
+      }
+
+      const xmlStart = window.search(XML_INVOKE_OPEN)
+      if (xmlStart >= 0 && (idx < 0 || xmlStart < idx)) {
+        const prefix = window.slice(0, xmlStart)
+        recordSeenOpenTags(prefix)
+        block = window.slice(xmlStart)
+        window = ""
+        inside = true
+        dsml = true
+        xmlInvoke = true
+        return out + prefix + feed("")
       }
 
       // 窗口里出现完整 <tool_call> 开标签：进入块收集
@@ -2371,7 +2472,7 @@ function createMidTextExtractor(tools) {
           && (/^<\/?\s*(?:｜[^<>\n]*)?$/.test(tail)
             || /^<\|(?:DSML\|?)?[^<>\n]*$/.test(tail)
             || /^<\/[A-Za-z_-]*(?:\s+[A-Za-z_-]*)?\s*$/.test(tail))
-        const isParamPrefix = tail.length <= 512 && PARAM_OPEN_PREFIX_RE.test(tail)
+        const isParamPrefix = tail.length <= 512 && (PARAM_OPEN_PREFIX_RE.test(tail) || XML_INVOKE_PREFIX.test(tail))
         if (isToolPrefix || isDsmlPrefix || isParamPrefix) {
           const prefix = window.slice(0, lt)
           recordSeenOpenTags(prefix)

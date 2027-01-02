@@ -1822,6 +1822,79 @@ const collectSseFrames = async (src, options = {}) => {
   return frames
 }
 
+const xmlTool = {
+  name: "PowerShell",
+  input_schema: {
+    properties: {
+      command: { type: "string" }, timeout: { type: "integer" },
+      ratio: { type: "number" }, quiet: { type: "boolean" },
+    },
+    required: ["command"],
+  },
+}
+const xmlParams = '<parameter name="command">echo "demo" < a > b</parameter>\n' +
+  '<parameter name="timeout">42</parameter><parameter name="ratio">0.25</parameter>' +
+  '<parameter name="quiet">false</parameter>'
+const xmlCall = { name: "PowerShell", arguments: { command: 'echo "demo" < a > b', timeout: 42, ratio: 0.25, quiet: false } }
+const invoke = (body) => '<invoke name="PowerShell">' + body + "</invoke>"
+
+test("两种标签在行内代码、嵌套围栏和中文引用中均保留原文", async () => {
+  for (const block of [invoke(xmlParams), POWERSHELL_SAMPLE]) {
+    const tools = [block === POWERSHELL_SAMPLE ? TOOL_POWERSHELL : xmlTool]
+    for (const input of ["`example: " + block + "`", "````md\n```xml\n" + block + "\n```\n````", "“  " + block + "”"]) {
+      assert.deepEqual(extractTextBridgeCalls(input, tools), { text: input, calls: [] })
+      const src = [...input].map((content) => "data: " + sseChunk({ content }) + "\n\n").join("")
+      const frames = await collectSseFrames(src + "data: [DONE]\n\n", { tools })
+      assert.equal(frames.map((frame) => frame.delta?.content).join(""), input)
+      assert.ok(!frames.some((frame) => frame.delta?.tool_calls))
+    }
+  }
+})
+
+test("裸 invoke 支持 arguments 包装与直接参数，保留字符串并转换标量", () => {
+  for (const body of [xmlParams, "<arguments>" + xmlParams + "</arguments>"]) {
+    assert.deepEqual(extractTextBridgeCalls(invoke(body), [xmlTool]), { text: "", calls: [xmlCall] })
+  }
+})
+
+test("裸 invoke 不执行引用、截断、未知工具、残缺参数和重复键", () => {
+  assert.deepEqual(extractTextBridgeCalls(invoke(xmlParams)), { text: invoke(xmlParams), calls: [] })
+  for (const text of [
+    "'" + invoke(xmlParams) + "'", invoke(xmlParams).slice(0, -9), xmlParams + "</arguments></invoke>",
+    "“" + invoke(xmlParams) + "”", "```xml\n" + invoke(xmlParams) + "\n```",
+    invoke(xmlParams.replace("parameter name", "parameter data-name")),
+    invoke(xmlParams.replace("parameter name", "parameter name='wrong' name")),
+    invoke(xmlParams).replace('PowerShell"', "PowerShell'"),
+    invoke(xmlParams).replace("PowerShell", "Other"), invoke(xmlParams + xmlParams),
+    invoke(xmlParams.replace("42", "1.2")), invoke(xmlParams.replace("false", "no")),
+    invoke(xmlParams.replace("timeout", "other")), invoke("<arguments>" + xmlParams),
+    invoke('<parameter name="quiet">true</parameter>'),
+  ]) {
+    assert.deepEqual(extractTextBridgeCalls(text, [xmlTool]), { text, calls: [] })
+  }
+})
+
+test("裸 invoke 的流式正文逐字符分片不漏标签，引用原样保留", async () => {
+  for (const body of [xmlParams, "<arguments>" + xmlParams + "</arguments>"]) {
+    for (const prefix of ["", "正文", "示例：'", "“", "```xml\n", "~~~xml\n"]) {
+      const quoted = prefix !== "" && prefix !== "正文"
+      const input = prefix + invoke(body) + (quoted ? "'" : "") + "结束"
+      for (const step of [1, 3, 11, input.length]) {
+        let src = ""
+        for (let i = 0; i < input.length; i += step) {
+          src += "data: " + sseChunk({ content: input.slice(i, i + step) }) + "\n\n"
+        }
+        src += "data: " + sseChunk({}, "stop") + "\n\ndata: [DONE]\n\n"
+        const frames = await collectSseFrames(src, { tools: [xmlTool] })
+        const calls = frames.flatMap((frame) => frame.delta?.tool_calls ?? [])
+        assert.equal(frames.map((frame) => frame.delta?.content).join(""), quoted ? input : prefix + "结束")
+        assert.equal(calls.length, quoted ? 0 : 1)
+        if (!quoted) assert.deepEqual(JSON.parse(calls[0].function.arguments), xmlCall.arguments)
+      }
+    }
+  }
+})
+
 test("restoreTextBridgeResponse：流式 SSE 普通文本边到边发，不再攒到 finish", async () => {
   let src = ""
   for (const piece of ["你好", "！今天", "天气不错。"]) src += `data: ${sseChunk({ content: piece })}\n\n`
