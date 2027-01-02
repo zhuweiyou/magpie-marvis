@@ -328,7 +328,7 @@ export function loaderHook(input, options = {}) {
           const isSse = /event-stream|text\/plain/i.test(ct) && out.body
           if (isSse) {
             if (!streamSmooth) return out
-            return unpackToolCallStream(out, { packed: false, smooth: true })
+            return unpackToolCallStream(out, { smooth: true })
           }
           return out
         }

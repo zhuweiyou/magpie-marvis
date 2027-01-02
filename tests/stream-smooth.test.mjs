@@ -33,9 +33,9 @@ test("pickChars：积压越多每拍越多，并且有上限", () => {
   assert.ok(big <= 240)
 })
 
-test("默认（未打包、未开平滑）不改动响应", async () => {
+test("未开平滑：不改动响应", async () => {
   const res = responseOf(ev({ ...base, choices: [{ index: 0, delta: { content: "你好" }, finish_reason: null }] }) + "data: [DONE]\n\n")
-  const same = unpackToolCallStream(res, { packed: false, smooth: false })
+  const same = unpackToolCallStream(res, { smooth: false })
   assert.equal(same, res)
 })
 
@@ -43,54 +43,12 @@ test("开启平滑：文本被切片发出，拼回来与原文一致，且不�
   const pulse = "钟灵航空的鱼学会了记住事情，"
   const src = Array.from({ length: 40 }, () => ev({ ...base, choices: [{ index: 0, delta: { content: pulse }, finish_reason: null }] }))
     .join("") + "data: [DONE]\n\n"
-  const { frames, done, raw } = await readAll(src, { packed: false, smooth: true })
+  const { frames, done, raw } = await readAll(src, { smooth: true })
   assert.equal(done, true)
   const text = frames.map((f) => f.choices?.[0]?.delta?.content ?? "").join("")
   assert.equal(text, pulse.repeat(40))
   assert.ok(frames.length > 40, `应该切成多片，实际 ${frames.length} 片`)
   assert.ok(!raw.includes("\n\n\n"), "不应该出现三连换行")
-})
-
-test("开启平滑时工具调用仍被正确还原", async () => {
-  const args = '{"tool_name":"web_fetch","arguments":{"url":"https://example.com"}}'
-  let src = ev({ ...base, choices: [{ index: 0, delta: { content: "好，去看一眼。" }, finish_reason: null }] })
-  src += ev({ ...base, choices: [{ index: 0, delta: { tool_calls: [{ index: 0, id: "call_1", type: "function", function: { name: "invoke_mcp_tool", arguments: "" } }] }, finish_reason: null }] })
-  for (let i = 0; i < args.length; i += 6) {
-    src += ev({ ...base, choices: [{ index: 0, delta: { tool_calls: [{ index: 0, function: { arguments: args.slice(i, i + 6) } }] }, finish_reason: null }] })
-  }
-  src += ev({ ...base, choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }] }) + "data: [DONE]\n\n"
-  const { frames, done } = await readAll(src, { packed: true, smooth: true })
-  assert.equal(done, true)
-  let name = null
-  let argumentsText = ""
-  for (const f of frames) {
-    for (const tc of f.choices?.[0]?.delta?.tool_calls ?? []) {
-      if (tc.function?.name) name = tc.function.name
-      if (tc.function?.arguments) argumentsText += tc.function.arguments
-    }
-  }
-  assert.equal(name, "web_fetch")
-  assert.deepEqual(JSON.parse(argumentsText), { url: "https://example.com" })
-})
-
-test("模型直接吐真实工具名：参数原样保留，不拆壳成 {}", async () => {
-  const args = JSON.stringify({ file_path: "E:\\下载\\x.txt", content: "你好" })
-  let src = ev({ ...base, choices: [{ index: 0, delta: { tool_calls: [{ index: 0, id: "c2", type: "function", function: { name: "write", arguments: "" } }] }, finish_reason: null }] })
-  for (let i = 0; i < args.length; i += 5) {
-    src += ev({ ...base, choices: [{ index: 0, delta: { tool_calls: [{ index: 0, function: { arguments: args.slice(i, i + 5) } }] }, finish_reason: null }] })
-  }
-  src += ev({ ...base, choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }] }) + "data: [DONE]\n\n"
-  const { frames } = await readAll(src, { packed: true, smooth: false })
-  let name = null
-  let argumentsText = ""
-  for (const f of frames) {
-    for (const tc of f.choices?.[0]?.delta?.tool_calls ?? []) {
-      if (tc.function?.name) name = tc.function.name
-      if (tc.function?.arguments) argumentsText += tc.function.arguments
-    }
-  }
-  assert.equal(name, "write")
-  assert.deepEqual(JSON.parse(argumentsText), { file_path: "E:\\下载\\x.txt", content: "你好" })
 })
 
 test("上游断流：不同下游伪装成正常结束，而是把错误传出去", async () => {
@@ -104,7 +62,7 @@ test("上游断流：不同下游伪装成正常结束，而是把错误传出�
     },
   }), { headers: { "content-type": "text/event-stream" } })
 
-  const reader = unpackToolCallStream(res, { packed: false, smooth: true }).body.getReader()
+  const reader = unpackToolCallStream(res, { smooth: true }).body.getReader()
   let received = ""
   await assert.rejects(async () => {
     while (true) {
@@ -118,37 +76,24 @@ test("上游断流：不同下游伪装成正常结束，而是把错误传出�
   assert.ok(!received.includes("[DONE]"), "不应该伪造 [DONE]")
 })
 
-test("同帧既有正文又有 tool_calls：不泄漏 invoke_mcp_tool 包装名", async () => {
-  const args = '{"tool_name":"read","arguments":{"file_path":"E:\\\\a.txt"}}'
-  const mixedArgs = `{"tool_name":"read","arguments":{"file_path":"E:\\\\a.txt"}}`
-  let src = ev({
-    ...base,
-    choices: [{
-      index: 0,
-      delta: {
-        content: "佳佳先读一下。",
-        tool_calls: [{ index: 0, id: "c3", type: "function", function: { name: "invoke_mcp_tool", arguments: mixedArgs } }],
-      },
-      finish_reason: null,
-    }],
-  })
-  src += ev({ ...base, choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }] }) + "data: [DONE]\n\n"
-  void args
-
-  for (const smooth of [false, true]) {
-    const { frames, raw } = await readAll(src, { packed: true, smooth })
-    assert.ok(!raw.includes('"invoke_mcp_tool"'), `smooth=${smooth} 时不该把包装名透给下游`)
-    const names = []
-    let argumentsText = ""
-    for (const f of frames) {
-      for (const tc of f.choices?.[0]?.delta?.tool_calls ?? []) {
-        if (tc.function?.name) names.push(tc.function.name)
-        if (tc.function?.arguments) argumentsText += tc.function.arguments
-      }
-    }
-    assert.deepEqual(names, ["read"], `smooth=${smooth} 时工具名应只还原一次`)
-    assert.deepEqual(JSON.parse(argumentsText), { file_path: "E:\\a.txt" })
-  }
+test("开启平滑：tool_calls 帧原样透传（含与正文同帧、含与 finish 同帧）", async () => {
+  const tc = [{ index: 0, id: "call_1", type: "function", function: { name: "Bash", arguments: '{"command":"ls"}' } }]
+  const src =
+    ev({ ...base, choices: [{ index: 0, delta: { content: "好" }, finish_reason: null }] }) +
+    ev({ ...base, choices: [{ index: 0, delta: { content: "，执行。", tool_calls: tc }, finish_reason: null }] }) +
+    ev({ ...base, choices: [{ index: 0, delta: { tool_calls: tc }, finish_reason: "tool_calls" }] }) +
+    "data: [DONE]\n\n"
+  const { frames, done } = await readAll(src, { smooth: true })
+  assert.equal(done, true)
+  const calls = frames.flatMap((f) => f.choices?.[0]?.delta?.tool_calls ?? [])
+  assert.equal(calls.length, 2, "两个含 tool_calls 的帧都应保留")
+  assert.equal(calls[0].function.name, "Bash")
+  assert.equal(calls[1].index, 0)
+  const finishFrame = frames.find((f) => f.choices?.[0]?.finish_reason === "tool_calls")
+  assert.ok(finishFrame?.choices?.[0]?.delta?.tool_calls?.length === 1, "finish 帧里的 tool_calls 不应被剥掉")
+  // 正文照常切片发出
+  const content = frames.map((f) => f.choices?.[0]?.delta?.content ?? "").join("")
+  assert.equal(content, "好，执行。")
 })
 
 test("多 choice 不做节拍：原样透传，不重复下发其他 choice 的正文", async () => {
@@ -160,6 +105,6 @@ test("多 choice 不做节拍：原样透传，不重复下发其他 choice 的�
     ],
   }
   const src = ev(chunk) + "data: [DONE]\n\n"
-  const { frames } = await readAll(src, { packed: false, smooth: true })
+  const { frames } = await readAll(src, { smooth: true })
   assert.equal(frames.length, 1, `多 choice 应该一帧原样透传，实际 ${frames.length} 帧`)
 })
