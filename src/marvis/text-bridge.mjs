@@ -1038,23 +1038,118 @@ function extractClosedToolBlocks(text, calls, tools) {
   return out
 }
 
-const DSML_VBAR = "[|｜]{1,2}"
-
 function attrValue(attrs, name) {
   const re = new RegExp(`\\b${name}\\s*=\\s*"([^"]*)"|\\b${name}\\s*=\\s*'([^']*)'`, "i")
   const m = re.exec(attrs)
   return m ? (m[1] ?? m[2]) : ""
 }
 
+// DSML 标记：全角竖线 ｜ 包裹（DeepSeek 原生形状），或半角带字面 DSML（<|DSML| …>）
+const DSML_MARK_SRC = "(?:｜|\\|?DSML\\|?)"
 const DSML_INVOKE_RE = new RegExp(
-  "<[^<>]*?" + DSML_VBAR + "\\s*DSML\\s*" + DSML_VBAR + "\\s*invoke\\b([^>]*)>([\\s\\S]*?)</?[^<>]*?" + DSML_VBAR + "\\s*DSML\\s*" + DSML_VBAR + "\\s*invoke\\s*>",
+  "<[^<>\\n]*" + DSML_MARK_SRC + "[^<>\\n]*\\binvoke\\b([^>]*)>([\\s\\S]*?)</?[^<>\\n]*" + DSML_MARK_SRC + "[^<>\\n]*\\binvoke\\s*>",
   "gi",
 )
 const DSML_PARAM_RE = new RegExp(
-  "<[^<>]*?" + DSML_VBAR + "\\s*DSML\\s*" + DSML_VBAR + "\\s*parameter\\b([^>]*)>([\\s\\S]*?)</?[^<>]*?" + DSML_VBAR + "\\s*DSML\\s*" + DSML_VBAR + "\\s*parameter\\s*>",
+  "<[^<>\\n]*" + DSML_MARK_SRC + "[^<>\\n]*\\bparameter\\b([^>]*)>([\\s\\S]*?)</?[^<>\\n]*" + DSML_MARK_SRC + "[^<>\\n]*\\bparameter\\s*>",
   "gi",
 )
-const DSML_ANY_TAG_RE = new RegExp("</?[^<>]*?" + DSML_VBAR + "\\s*DSML\\s*" + DSML_VBAR + "[^>]*>", "gi")
+const DSML_ANY_TAG_RE = new RegExp("</?[^<>\\n]*" + DSML_MARK_SRC + "[^<>\\n]*>", "gi")
+
+/** DeepSeek 经典原生格式：open + name«json» + close（«» 括段载荷，0.20.x parseDsmlClassic） */
+const DSML_CLASSIC_OPEN = "<\uff5ctool\u2581call\u2581begin\uff5c>"
+const DSML_CLASSIC_END = "<\uff5ctool\u2581call\u2581end\uff5c>"
+const DSML_CLASSIC_RE = new RegExp(
+  DSML_CLASSIC_OPEN + "\\s*([^«»\\n]*)\\s*«([\\s\\S]*?)»\\s*«?([\\s\\S]*?)" + DSML_CLASSIC_END,
+  "g",
+)
+
+/** 工具参数声明的类型表：工具名 → Map(参数名 → JSON Schema type) */
+function schemaTypeMap(tools) {
+  const map = new Map()
+  for (const tool of Array.isArray(tools) ? tools : []) {
+    const fn = toolFunction(tool)
+    const name = fn && typeof fn.name === "string" ? fn.name.trim() : ""
+    if (!name) continue
+    const schema = toolSchema(tool)
+    const props = schema && typeof schema.properties === "object" && schema.properties ? schema.properties : null
+    const types = new Map()
+    if (props) {
+      for (const [k, v] of Object.entries(props)) {
+        if (v && typeof v.type === "string") types.set(k, v.type)
+      }
+    }
+    map.set(name, types)
+  }
+  return map
+}
+
+/** DSML 参数值类型归一：string="true" 或 schema 声明 string → 保持字符串；否则按 schema / JSON 字面量还原 */
+function coerceDsmlValue(raw, attrs, schemaType) {
+  const s = String(raw).trim()
+  if (/string\s*=\s*"true"/.test(attrs) || schemaType === "string") return s
+  // string="false"：模型显式声明值不是字符串——强制按 JSON 还原
+  if (/string\s*=\s*"false"/.test(attrs)) {
+    try {
+      return JSON.parse(s)
+    } catch {
+      /* 解析不了就当字符串 */
+    }
+  }
+  if (schemaType === "number" || schemaType === "integer") {
+    const n = Number(s)
+    return s !== "" && Number.isFinite(n) ? n : s
+  }
+  if (schemaType === "boolean") {
+    if (s === "true") return true
+    if (s === "false") return false
+    return s
+  }
+  if ((s.startsWith("{") && s.endsWith("}")) || (s.startsWith("[") && s.endsWith("]"))) {
+    try {
+      return JSON.parse(s)
+    } catch {
+      return s
+    }
+  }
+  return s
+}
+
+/**
+ * 解析经典原生格式块；能解析的还原成 calls，块区域从正文剥掉。
+ * 训练格式（chat template 展开形状）：name 与 arguments 各占一个 «» 括段——
+ *   瞧着…瞧着
+ * 也兼容 name 直接写在开标记里 / 载荷只有一个 JSON 的简化形状。
+ */
+function parseDsmlClassic(text) {
+  if (!text || !text.includes("tool\u2581call")) return { calls: [], rest: text }
+  const calls = []
+  const rest = text.replace(DSML_CLASSIC_RE, (whole, namePart, firstName, tail) => {
+    let name = ""
+    let jsonPart = ""
+    const argsSplit = tail.match(/^\s*arguments\s*«([\s\S]*?)»\s*$/) || (firstName ? null : tail.match(/«([\s\S]*?)»\s*$/))
+    if (argsSplit) {
+      name = (firstName && firstName.trim()) || namePart.trim() || ""
+      jsonPart = argsSplit[1]
+    } else {
+      name = (firstName && firstName.trim()) || namePart.trim() || ""
+      jsonPart = tail.trim()
+      if (!jsonPart && firstName) jsonPart = ""
+    }
+    if (!name) return whole
+    jsonPart = jsonPart.replace(/^«/, "").replace(/»$/, "").trim()
+    let args = null
+    try {
+      args = parseJsonLoose(jsonPart)
+    } catch {
+      args = null
+    }
+    if (!args || typeof args !== "object" || Array.isArray(args)) return whole
+    calls.push({ name, arguments: args })
+    return ""
+  })
+  return { calls, rest }
+}
 
 /**
  * 补全被截断的 JSON 对象：模型写到 arguments 对象闭合就断了（最外层 `}` 缺失、
@@ -1189,8 +1284,21 @@ function extractUnclosedToolBlocks(text, calls, tools) {
   return out + text.slice(last)
 }
 
-/** DSML invoke 块抽出；块尾紧邻的幻觉闭合标签同样顺手吞掉（issue #41）。 */
-function extractDsmlInvokes(text, calls) {
+/**
+ * DSML invoke 块抽出（旧 parseDsmlInvokes 口径）：经典 «» 格式 + invoke/parameter 块，
+ * 参数按 schema 类型还原；孤立的 parameter 块在恰好一个调用时并入其参数；
+ * 残余 DSML 标记剥掉。块尾紧邻的幻觉闭合标签同样顺手吞掉（issue #41）。
+ */
+function extractDsmlInvokes(text, calls, tools) {
+  // 经典原生格式（tool▁call begin/end + «» 载荷）先解析
+  if (text.includes("tool\u2581call")) {
+    const classic = parseDsmlClassic(text)
+    if (classic.calls.length) calls.push(...classic.calls)
+    text = classic.rest
+  }
+  if (!text.includes("｜") && !text.includes("<|")) return text
+
+  const types = schemaTypeMap(tools)
   let out = ""
   let last = 0
   DSML_INVOKE_RE.lastIndex = 0
@@ -1200,33 +1308,41 @@ function extractDsmlInvokes(text, calls) {
     const attrs = m[1]
     const body = m[2]
     const name = attrValue(attrs, "name").trim()
-    if (!name) continue
-    const args = {}
+    const params = {}
     DSML_PARAM_RE.lastIndex = 0
     let pm
     while ((pm = DSML_PARAM_RE.exec(body))) {
       const pname = attrValue(pm[1], "name").trim()
       if (!pname) continue
-      const isString = attrValue(pm[1], "string").toLowerCase() === "true"
-      const raw = pm[2]
-      if (isString) {
-        args[pname] = raw
-        continue
-      }
-      const trimmed = raw.trim()
-      try {
-        args[pname] = JSON.parse(trimmed)
-      } catch {
-        args[pname] = raw
-      }
+      const schemaType = types.get(name)?.get(pname) || ""
+      params[pname] = coerceDsmlValue(pm[2], pm[1], schemaType)
     }
-    calls.push({ name, arguments: args })
+    if (!name && Object.keys(params).length === 0) continue
+    if (name) calls.push({ name, arguments: params })
     out += text.slice(last, m.index)
     last = skipOrphanCloseTag(text, m.index + whole.length)
     DSML_INVOKE_RE.lastIndex = last
   }
-  if (last === 0) return text
-  return out + text.slice(last)
+  let rest = last === 0 ? text : out + text.slice(last)
+
+  // 孤立的 parameter 块：收集并剥掉；恰好一个调用时并入它的参数
+  const orphanParams = []
+  rest = rest.replace(DSML_PARAM_RE, (whole, attrs, value) => {
+    const pname = attrValue(attrs, "name").trim()
+    if (!pname) return whole
+    orphanParams.push([pname, attrs, value])
+    return ""
+  })
+  if (orphanParams.length > 0 && calls.length === 1) {
+    const target = calls[0]
+    for (const [pname, attrs, value] of orphanParams) {
+      if (target.arguments[pname] !== undefined) continue
+      target.arguments[pname] = coerceDsmlValue(value, attrs, types.get(target.name)?.get(pname) || "")
+    }
+  }
+
+  // 残余的孤立 DSML 标记剥掉，正文保留
+  return rest.replace(DSML_ANY_TAG_RE, "")
 }
 
 /** 泛 DSML 标记：'<' 与 '>' 之间夹全角竖线或 DSML 字样的标签（旧 DSML_MARK_RE 口径） */
@@ -1290,7 +1406,7 @@ export function extractTextBridgeCalls(input, tools = null) {
 
   text = extractUnclosedToolBlocks(text, calls, tools)
 
-  text = extractDsmlInvokes(text, calls)
+  text = extractDsmlInvokes(text, calls, tools)
 
   text = text.replace(DSML_ANY_TAG_RE, "")
 
@@ -1312,7 +1428,7 @@ function openAiToolCalls(calls, startIndex = 0) {
 }
 
 function hasBridgeMarkers(text) {
-  return TOOL_OPEN_ONE_RE.test(text) || /DSML/i.test(text)
+  return TOOL_OPEN_ONE_RE.test(text) || /DSML/i.test(text) || text.includes("｜")
 }
 
 /** Non-stream completion: rewrite content into text + tool_calls when bridge blocks are found. */

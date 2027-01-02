@@ -877,6 +877,74 @@ test("prepareTextBridgeRequest：assistant 历史里的 DSML 泄漏标记被清�
   assert.equal(normal.messages[1].content, "我们在讨论 <tool_call> 协议的写法")
 })
 
+// ---------------------------------------------------------------------------
+// DSML 经典格式 / 放宽 invoke / 参数类型还原 / 孤儿 parameter 合并
+// （0.20.x parseDsmlInvokes 口径，v0.21.0 丢失）
+// ---------------------------------------------------------------------------
+
+test("extractTextBridgeCalls：DSML 经典原生格式（interleaved + «…» 载荷）还原", () => {
+  const OPEN = "<｜tool▁call▁begin｜>"
+  const END = "<｜tool▁call▁end｜>"
+  const src = `前 ${OPEN}function«Bash»arguments«{"command":"ls"}»${END} 后`
+  const { text, calls } = extractTextBridgeCalls(src)
+  assert.equal(calls.length, 1)
+  assert.deepEqual(calls[0], { name: "Bash", arguments: { command: "ls" } })
+  assert.equal(text, "前  后")
+})
+
+test("extractTextBridgeCalls：全角竖线 DSML invoke（不写字面 DSML）也能还原", () => {
+  const src =
+    '<｜tool▁invoke name="Bash"><｜tool▁parameter name="command" string="true">ls</｜tool▁parameter></｜tool▁invoke>'
+  const { text, calls } = extractTextBridgeCalls(src)
+  assert.equal(calls.length, 1)
+  assert.deepEqual(calls[0], { name: "Bash", arguments: { command: "ls" } })
+  assert.equal(text, "")
+})
+
+test("extractTextBridgeCalls：DSML 参数按 schema 类型还原（number / boolean / string）", () => {
+  const tools = [
+    {
+      type: "function",
+      function: {
+        name: "Bash",
+        parameters: {
+          type: "object",
+          properties: {
+            command: { type: "string" },
+            timeout: { type: "number" },
+            verbose: { type: "boolean" },
+          },
+        },
+      },
+    },
+  ]
+  const src =
+    '<|DSML| invoke name="Bash"><|DSML| parameter name="command" string="true">123</|DSML| parameter>' +
+    '<|DSML| parameter name="timeout">600000</|DSML| parameter>' +
+    '<|DSML| parameter name="verbose">true</|DSML| parameter></|DSML| invoke>'
+  const { calls } = extractTextBridgeCalls(src, tools)
+  assert.equal(calls.length, 1)
+  assert.deepEqual(calls[0].arguments, { command: "123", timeout: 600000, verbose: true })
+})
+
+test("extractTextBridgeCalls：孤立 DSML parameter 块并进唯一调用", () => {
+  const tools = [
+    {
+      type: "function",
+      function: {
+        name: "Bash",
+        parameters: { type: "object", properties: { command: { type: "string" }, timeout: { type: "number" } } },
+      },
+    },
+  ]
+  const src =
+    '<tool_call>{"name":"Bash","arguments":{"command":"ls"}}</tool_call> <｜tool▁parameter name="timeout">5000</｜tool▁parameter>'
+  const { text, calls } = extractTextBridgeCalls(src, tools)
+  assert.equal(calls.length, 1)
+  assert.deepEqual(calls[0].arguments, { command: "ls", timeout: 5000 })
+  assert.equal(text, "")
+})
+
 test("extractTextBridgeCalls：闭合块尾的幻觉闭合标签被吞掉（issue #41）", () => {
   const src = '<tool_call>{"name":"Bash","arguments":{"command":"ls"}}</tool_call>\n\n</result_removed>'
   const { text, calls } = extractTextBridgeCalls(src)
