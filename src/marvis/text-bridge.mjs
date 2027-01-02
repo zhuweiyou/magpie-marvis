@@ -410,9 +410,26 @@ function extractClosedToolBlocks(text, calls, tools) {
     sawCall = false
     const open = text.indexOf(TC_OPEN, pos)
     if (open < 0) break
-    const close = text.indexOf(TC_CLOSE, open + TC_OPEN.length)
-    if (close < 0) break
-    const inner = text.slice(open + TC_OPEN.length, close)
+    // 闭合标签不能用 indexOf 直接找：JSON 字符串里的 </tool_call> 字面量会提前截断
+    // （2027-01-02 实拍：command 是含 <tool_call>/</tool_call> 字面量的测试脚本）。
+    // 先用字符串感知的括号配对找到 JSON 结束位置，再确认后面紧跟 </tool_call>。
+    let p = open + TC_OPEN.length
+    while (p < text.length && /\s/.test(text[p])) p += 1
+    let close = -1
+    if (text[p] === "{") {
+      const end = scanJsonObjectEnd(text, p)
+      if (end > 0) {
+        let q = end
+        while (q < text.length && /\s/.test(text[q])) q += 1
+        if (text.startsWith(TC_CLOSE, q)) close = q
+      }
+    }
+    if (close < 0) {
+      out += text.slice(pos, open + TC_OPEN.length)
+      pos = open + TC_OPEN.length
+      continue
+    }
+    const inner = text.slice(p, close)
     const call = callFromJson(inner, tools)
     if (!call || afterQuote(text, open)) {
       out += text.slice(pos, open + TC_OPEN.length)
@@ -527,13 +544,6 @@ function extractUnclosedToolBlocks(text, calls, tools) {
   let idx = text.indexOf(TC_OPEN)
   while (idx >= 0) {
     const after = idx + TC_OPEN.length
-    const nextClose = text.indexOf(TC_CLOSE, after)
-    const nextOpen = text.indexOf(TC_OPEN, after)
-    if (nextClose >= 0 && (nextOpen < 0 || nextClose < nextOpen)) {
-      // 闭合块：extractClosedToolBlocks 已处理（解析失败的原样保留）
-      idx = nextOpen
-      continue
-    }
     let p = after
     while (p < text.length && /\s/.test(text[p])) p += 1
     const fence = /^```(?:json)?\s*/i.exec(text.slice(p, p + 16))
@@ -542,10 +552,21 @@ function extractUnclosedToolBlocks(text, calls, tools) {
       while (p < text.length && /\s/.test(text[p])) p += 1
     }
     if (text[p] !== "{") {
-      idx = nextOpen
+      idx = text.indexOf(TC_OPEN, after)
       continue
     }
     const end = scanJsonObjectEnd(text, p)
+    if (end > 0) {
+      // JSON 完整：从 JSON 结束位置往后看，下一个 </tool_call> 在下一个 <tool_call> 之前
+      // 的是闭合块（extractClosedToolBlocks 已处理或原样保留）。从 end 起找，
+      // 避免被 JSON 字符串里的 </tool_call> 字面量误导。
+      const nextClose = text.indexOf(TC_CLOSE, end)
+      const nextOpen = text.indexOf(TC_OPEN, end)
+      if (nextClose >= 0 && (nextOpen < 0 || nextClose < nextOpen)) {
+        idx = nextOpen
+        continue
+      }
+    }
     const truncated = end < 0
     const candidate = truncated ? text.slice(p) : text.slice(p, end)
     let call = callFromJson(candidate, tools)
@@ -554,7 +575,7 @@ function extractUnclosedToolBlocks(text, calls, tools) {
       call = callFromJson(completeTruncatedJson(candidate.replace(DSML_ANY_TAG_RE, "")), tools)
     }
     if (!call || afterQuote(text, idx)) {
-      idx = nextOpen
+      idx = text.indexOf(TC_OPEN, after)
       continue
     }
     out += text.slice(last, idx)
