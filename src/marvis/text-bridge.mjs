@@ -1047,11 +1047,11 @@ function attrValue(attrs, name) {
 // DSML 标记：全角竖线 ｜ 包裹（DeepSeek 原生形状），或半角带字面 DSML（<|DSML| …>）
 const DSML_MARK_SRC = "(?:｜|\\|?DSML\\|?)"
 const DSML_INVOKE_RE = new RegExp(
-  "<[^<>\\n]*" + DSML_MARK_SRC + "[^<>\\n]*\\binvoke\\b([^>]*)>([\\s\\S]*?)</?[^<>\\n]*" + DSML_MARK_SRC + "[^<>\\n]*\\binvoke\\s*>",
+  "<(?!\\/)[^<>\\n]*" + DSML_MARK_SRC + "[^<>\\n]*\\binvoke\\b([^>]*)>([\\s\\S]*?)</?[^<>\\n]*" + DSML_MARK_SRC + "[^<>\\n]*\\binvoke\\s*>",
   "gi",
 )
 const DSML_PARAM_RE = new RegExp(
-  "<[^<>\\n]*" + DSML_MARK_SRC + "[^<>\\n]*\\bparameter\\b([^>]*)>([\\s\\S]*?)</?[^<>\\n]*" + DSML_MARK_SRC + "[^<>\\n]*\\bparameter\\s*>",
+  "<(?!\\/)[^<>\\n]*" + DSML_MARK_SRC + "[^<>\\n]*\\bparameter\\b([^>]*)>([\\s\\S]*?)</?[^<>\\n]*" + DSML_MARK_SRC + "[^<>\\n]*\\bparameter\\s*>",
   "gi",
 )
 const DSML_ANY_TAG_RE = new RegExp("</?[^<>\\n]*" + DSML_MARK_SRC + "[^<>\\n]*>", "gi")
@@ -1258,10 +1258,20 @@ function extractUnclosedToolBlocks(text, calls, tools) {
     }
     const truncated = end < 0
     const candidate = truncated ? text.slice(p) : text.slice(p, end)
+    let consumedEnd = truncated ? text.length : end
     let call = callFromJson(candidate, tools)
     if (!call && truncated) {
       // 截断块尾部可能粘着 DSML 标签：先剥掉再补全括号
       call = callFromJson(completeTruncatedJson(candidate.replace(DSML_ANY_TAG_RE, "")), tools)
+    }
+    if (!call) {
+      // 混合形态兜底（0.20.x extractHybridToolDsmlCall）：
+      // <tool_call>{"name":"Bash 中途切 DSML parameter 块
+      const hybrid = extractHybridToolDsmlCall(text, p, tools)
+      if (hybrid) {
+        call = hybrid.call
+        consumedEnd = hybrid.end
+      }
     }
     if (!call || afterQuote(text, idx)) {
       idx = findToolOpen(text, afterOpen)
@@ -1269,7 +1279,7 @@ function extractUnclosedToolBlocks(text, calls, tools) {
     }
     out += text.slice(last, idx)
     calls.push(call)
-    last = truncated ? text.length : end
+    last = consumedEnd
     if (!truncated) {
       // 代码围栏收尾 ``` 也吞掉（<tool_call>\n```json\n{…}\n```）
       let q = last
@@ -1282,6 +1292,57 @@ function extractUnclosedToolBlocks(text, calls, tools) {
   }
   if (last === 0) return text
   return out + text.slice(last)
+}
+
+/**
+ * 混合形态兜底（0.20.x extractHybridToolDsmlCall）：模型以 <tool_call>{"name":"Bash 开头，
+ * 中途切到 DSML parameter 块（2027-01-01 实拍：
+ * `<tool_call>{"name":"Bash</｜ ｜DSML｜ ｜parameter> <｜ ｜DSML｜ ｜parameter name="arguments" string="true">…
+ * </｜ ｜DSML｜ ｜parameter> </｜ ｜DSML｜ ｜invoke> </｜ ｜DSML｜ ｜calls>`）。
+ */
+function extractHybridToolDsmlCall(src, p, tools) {
+  const tail = src.slice(p)
+  if (!(tail.includes("｜") || tail.includes("<|DSML|"))) return null
+  const nextOpen = tail.search(TOOL_OPEN_ONE_RE)
+  const scope = nextOpen >= 0 ? tail.slice(0, nextOpen) : tail
+  const nameMatch = /^\{\s*"(?:name|tool_name|tool)"\s*:\s*"([^"<\n]+)"?\s*(?=<[^<>\n]*(?:｜|\|?DSML\|?))/.exec(scope)
+  if (!nameMatch) return null
+  const name = nameMatch[1].trim()
+  if (!name) return null
+  const types = schemaTypeMap(tools)
+  const args = {}
+  let lastEnd = nameMatch[0].length
+  let matchedParam = false
+  const paramRe = new RegExp(DSML_PARAM_RE.source, "g")
+  paramRe.lastIndex = lastEnd
+  let pm
+  while ((pm = paramRe.exec(scope)) !== null) {
+    matchedParam = true
+    const attrs = pm[1]
+    const value = pm[2]
+    const paramName = attrValue(attrs, "name").trim()
+    if (!paramName) continue
+    const parsed = ARG_ATTR_KEYS.has(paramName) ? parseJsonLoose(value) : null
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      Object.assign(args, parsed)
+    } else {
+      args[paramName] = coerceDsmlValue(value, attrs, types.get(name)?.get(paramName) || "")
+    }
+    lastEnd = pm.index + pm[0].length
+  }
+  if (!matchedParam) return null
+  // 吃掉紧随其后的 DSML / 闭合标签尾巴
+  let consumed = lastEnd
+  for (;;) {
+    const restScope = scope.slice(consumed)
+    const token =
+      /^\s+/.exec(restScope) ||
+      /^<\/[^<>\n]*(?:｜|\|?DSML\|?)[^<>\n]*>/.exec(restScope) ||
+      TOOL_CLOSE_AT_START_RE.exec(restScope)
+    if (!token) break
+    consumed += token[0].length
+  }
+  return { call: { name, arguments: args }, end: p + consumed }
 }
 
 /**

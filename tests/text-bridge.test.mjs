@@ -945,6 +945,16 @@ test("extractTextBridgeCalls：孤立 DSML parameter 块并进唯一调用", () 
   assert.equal(text, "")
 })
 
+test("extractTextBridgeCalls：<tool_call> JSON 中途切 DSML parameter 混合形态还原（旧实拍）", () => {
+  const src = "<tool_call>{\"name\":\"Bash</\uff5c \uff5cDSML\uff5c \uff5cparameter> <\uff5c \uff5cDSML\uff5c \uff5cparameter name=\"arguments\" string=\"true\">{\"command\":\"cd /demo/proj && grep -n \"_RETAIN_SECONDS\\\\|retain\\\\|Path(\" server_py/media.py | head -20; echo '=== \u4fdd\u5b58\u8def\u5f84 ==='; grep -n \"def .*save\\\\|mkdir\" server_py/media.py | head -12\",\"description\":\"\u627e\u914d\u56fe\u843d\u76d8\u8def\u5f84\"}</\uff5c \uff5cDSML\uff5c \uff5cparameter> </\uff5c \uff5cDSML\uff5c \uff5cinvoke> </\uff5c \uff5cDSML\uff5c \uff5ccalls>"
+  const { text, calls } = extractTextBridgeCalls(src)
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].name, "Bash")
+  assert.equal(calls[0].arguments.description, "找配图落盘路径")
+  assert.ok(calls[0].arguments.command.includes("_RETAIN_SECONDS"))
+  assert.equal(text, "")
+})
+
 test("extractTextBridgeCalls：闭合块尾的幻觉闭合标签被吞掉（issue #41）", () => {
   const src = '<tool_call>{"name":"Bash","arguments":{"command":"ls"}}</tool_call>\n\n</result_removed>'
   const { text, calls } = extractTextBridgeCalls(src)
