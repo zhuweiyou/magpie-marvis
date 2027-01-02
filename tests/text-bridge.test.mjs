@@ -212,6 +212,53 @@ test("extractTextBridgeCalls：不是 JSON 的 <tool_call> 文本原样保留", 
   assert.equal(text, src)
 })
 
+test("extractTextBridgeCalls：引号字符串里的 <tool_call> 字面量不当成调用（2027-01-02 实拍）", () => {
+  const src =
+    'test("x", () => {\n' +
+    "  const src = '<tool_call>{\"name\":\"Bash\",\"arguments\":{\"command\":\"ls\"}}</tool_call>'\n" +
+    "})"
+  const { text, calls } = extractTextBridgeCalls(src)
+  assert.equal(calls.length, 0)
+  assert.equal(text, src)
+})
+
+test("extractTextBridgeCalls：双引号 / 反引号里的 <tool_call> 字面量也不当成调用", () => {
+  for (const q of ['"', "`"]) {
+    const src = `const s = ${q}<tool_call>{"name":"Bash","arguments":{"command":"ls"}}</tool_call>${q}`
+    const { text, calls } = extractTextBridgeCalls(src)
+    assert.equal(calls.length, 0, q)
+    assert.equal(text, src, q)
+  }
+})
+
+test("extractTextBridgeCalls：引号里未闭合的 <tool_call> 字面量也不当成调用", () => {
+  const src = "const s = '<tool_call>{\"name\":\"Bash\",\"arguments\":{\"command\":\"ls\"}}"
+  const { calls } = extractTextBridgeCalls(src)
+  assert.equal(calls.length, 0)
+})
+
+test("extractTextBridgeCalls：不在引号里的 <tool_call> 块仍正常还原（对照组）", () => {
+  const src = '看这个：\n<tool_call>{"name":"Bash","arguments":{"command":"ls"}}</tool_call>'
+  const { text, calls } = extractTextBridgeCalls(src)
+  assert.equal(calls.length, 1)
+  assert.deepEqual(calls[0], { name: "Bash", arguments: { command: "ls" } })
+  assert.equal(text, "看这个：")
+})
+
+test("extractTextBridgeCalls：正文里测试代码字符串含多个 <tool_call> 字面量时一个都不触发（2027-01-02 实拍）", () => {
+  const src = [
+    'test("a", () => {',
+    "  const src = '<tool_call>{\"name\":\"Bash\",\"arguments\":{\"command\":\"ls\"}}</tool_call>'",
+    "})",
+    'test("b", () => {',
+    "  const src = '<tool_call>{\"name\":\"read\",\"arguments\":{\"path\":\"/tmp/a.txt\"}}</tool_call>'",
+    "})",
+  ].join("\n")
+  const { text, calls } = extractTextBridgeCalls(src)
+  assert.equal(calls.length, 0)
+  assert.equal(text, src)
+})
+
 test("restoreTextBridgeResponse：流式 SSE 里未闭合 <tool_call> 块也能还原成 tool_calls 帧", async () => {
   const chunk = (delta, finish = null) =>
     JSON.stringify({

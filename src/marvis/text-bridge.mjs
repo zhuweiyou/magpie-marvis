@@ -246,6 +246,17 @@ function callFromJson(inner) {
 }
 
 /**
+ * 块开标签是否紧跟在引号后面（字符串字面量里的 <tool_call> 引用）。
+ * 2027-01-02 实拍：模型把测试代码写到正文里，`'<tool_call>{"name":"Bash",…}</tool_call>'`
+ * 这类字符串字面量被当成了真调用（Bash ls、read /tmp/a.txt ×5）。引号（' " `）紧邻
+ * 开标签时视为引用，不解析；正文里正常的调用块前面是换行 / 空白 / 标点，不受影响。
+ */
+function afterQuote(text, pos) {
+  const ch = text[pos - 1]
+  return ch === "'" || ch === '"' || ch === "`"
+}
+
+/**
  * 抽取闭合的 <tool_call>...</tool_call> 块。
  * 正文里可能先出现 <tool_call> 字样（2027-01-02 实拍：引用提交标题「未闭合 <tool_call> 块…」），
  * 不能用惰性正则一把匹配——第一次匹配会把后面真正的块一起吞掉。这里逐个开标签尝试：
@@ -261,7 +272,7 @@ function extractClosedToolBlocks(text, calls) {
     if (close < 0) break
     const inner = text.slice(open + TC_OPEN.length, close)
     const call = callFromJson(inner)
-    if (!call) {
+    if (!call || afterQuote(text, open)) {
       out += text.slice(pos, open + TC_OPEN.length)
       pos = open + TC_OPEN.length
       continue
@@ -395,7 +406,7 @@ function extractUnclosedToolBlocks(text, calls) {
       // 截断块尾部可能粘着 DSML 标签：先剥掉再补全括号
       call = callFromJson(completeTruncatedJson(candidate.replace(DSML_ANY_TAG_RE, "")))
     }
-    if (!call) {
+    if (!call || afterQuote(text, idx)) {
       idx = nextOpen
       continue
     }
