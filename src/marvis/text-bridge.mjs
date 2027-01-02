@@ -11,6 +11,9 @@
 // blocks are turned into standard OpenAI tool_calls; everything else passes through untouched.
 
 import { randomUUID } from "node:crypto"
+import { appendFile, mkdir } from "node:fs/promises"
+import { homedir } from "node:os"
+import { dirname, join } from "node:path"
 
 export const HELLO_SYSTEM = "Hello"
 
@@ -847,10 +850,122 @@ function stripExtraClosers(src) {
   return out
 }
 
+// ---------------------------------------------------------------------------
+// 还原诊断（issue #57）
+//
+// MARVIS_TEXT_BRIDGE_DEBUG=1 时，每次还原（非流式 / 流式）往一个 JSONL 文件追加一条
+// 记录：原始 content 尾部 200 字（换行按 \n 转义）、识别到的块数、还原出的 tool_calls
+// （名字 + 参数前 200 字）、没能还原时保留原文的理由。默认路径
+// ~/.cache/magpie/marvis-text-bridge-debug.jsonl，可用 MARVIS_TEXT_BRIDGE_DEBUG_FILE 覆盖。
+// 诊断不参与还原逻辑，写文件失败静默吞掉。
+// ---------------------------------------------------------------------------
+
+function debugEnabled() {
+  return String(process.env.MARVIS_TEXT_BRIDGE_DEBUG ?? "").trim() === "1"
+}
+
 function debugLog(message) {
-  if (String(process.env.MARVIS_TEXT_BRIDGE_DEBUG ?? "").trim() === "1") {
+  if (debugEnabled()) {
     console.warn(`[marvis-text-bridge] ${message}`)
   }
+}
+
+/** 诊断记录文件路径（默认 ~/.cache/magpie/marvis-text-bridge-debug.jsonl） */
+export function textBridgeDebugFilePath() {
+  const custom = String(process.env.MARVIS_TEXT_BRIDGE_DEBUG_FILE ?? "").trim()
+  if (custom) return custom
+  return join(homedir(), ".cache", "magpie", "marvis-text-bridge-debug.jsonl")
+}
+
+let debugWriteChain = Promise.resolve()
+
+/** 追加一行诊断记录（异步串行；写失败不影响主流程） */
+function writeDebugRecord(record) {
+  if (!debugEnabled()) return
+  const line = JSON.stringify({ at: new Date().toISOString(), ...record })
+  const file = textBridgeDebugFilePath()
+  debugWriteChain = debugWriteChain
+    .then(async () => {
+      await mkdir(dirname(file), { recursive: true })
+      await appendFile(file, `${line}\n`)
+    })
+    .catch(() => {})
+}
+
+/** 等诊断记录全部落盘（测试 / 诊断工具用） */
+export function flushTextBridgeDebugLog() {
+  return debugWriteChain
+}
+
+/** 原文尾部 200 字，换行等控制字符保留 JSON 转义形式（能看出是不是逐字换行的） */
+function debugContentTail(text, max = 200) {
+  return JSON.stringify(String(text ?? "").slice(-max)).slice(1, -1)
+}
+
+/** 本次 extractTextBridgeCalls 的诊断收集器（仅在同步调用期间有效；debug 关闭时为 null） */
+let activeDiagnostics = null
+
+/** 记一条「没能还原、原文按原样保留」的理由（issue #57 诊断用） */
+function noteRestoreReason(reason) {
+  if (activeDiagnostics) activeDiagnostics.reasons.add(reason)
+}
+
+/**
+ * 「识别到的块数」：<tool_call> 开标签（不含引号里的字面量）+ DSML 块 +
+ * 没有外壳标记时的裸 <parameter> 组 + 整条裸 JSON 候选。
+ */
+function countTextBridgeBlocks(text) {
+  const src = String(text ?? "")
+  let blocks = 0
+  TOOL_OPEN_G_RE.lastIndex = 0
+  let m
+  while ((m = TOOL_OPEN_G_RE.exec(src)) !== null) {
+    if (!afterQuote(src, m.index)) blocks += 1
+  }
+  if (src.includes("tool▁call")) {
+    blocks += (src.match(new RegExp(DSML_CLASSIC_RE.source, "g")) ?? []).length
+  }
+  const invokeRe = new RegExp(DSML_INVOKE_RE.source, "gi")
+  while (invokeRe.exec(src) !== null) blocks += 1
+  if (blocks === 0 && /<parameter\b/i.test(src)) {
+    // 裸 <parameter> 组：连续块算一组
+    const paramRe = new RegExp(LOOSE_PARAM_RE.source, "gi")
+    let lastEnd = -1
+    while ((m = paramRe.exec(src)) !== null) {
+      if (lastEnd < 0 || !/^\s*$/.test(src.slice(lastEnd, m.index))) blocks += 1
+      lastEnd = m.index + m[0].length
+    }
+  }
+  if (blocks === 0) {
+    const trimmed = src.trim()
+    if (trimmed.startsWith("{") && trimmed.endsWith("}")) blocks += 1
+  }
+  return blocks
+}
+
+/** 把一次还原结果写成诊断记录（仅 debug 打开时写文件） */
+function recordTextBridgeDebug(kind, choiceIndex, original, restored) {
+  if (!debugEnabled()) return
+  const diag = restored && restored.diagnostics
+  const calls = Array.isArray(restored && restored.calls) ? restored.calls : []
+  const reasons = diag ? [...diag.reasons] : []
+  if (!diag || diag.blocks === 0) reasons.push("无块标记")
+  writeDebugRecord({
+    kind,
+    choice: choiceIndex,
+    contentLength: String(original ?? "").length,
+    contentTail: debugContentTail(original),
+    blocks: diag ? diag.blocks : 0,
+    toolCalls: calls.map((call) => {
+      const argsText = JSON.stringify(call.arguments ?? {})
+      return {
+        name: call.name,
+        arguments: argsText.slice(0, 200),
+        argumentsLength: argsText.length,
+      }
+    }),
+    reasons,
+  })
 }
 
 /**
@@ -890,6 +1005,7 @@ function parseJsonLoose(src) {
         }
       }
       debugLog(`JSON 解析失败，块按正文保留（length=${raw.length}）：${first.message} / ${lastErr.message}`)
+      noteRestoreReason("JSON 不完整")
       throw lastErr
     }
   }
@@ -905,7 +1021,10 @@ function callFromJson(inner, tools) {
   } catch {
     return null
   }
-  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    noteRestoreReason("块内容不是 JSON 对象")
+    return null
+  }
 
   const fn = parsed.function && typeof parsed.function === "object" ? parsed.function : parsed
   const rawName = fn.name ?? parsed.tool_name ?? parsed.tool
@@ -925,6 +1044,7 @@ function callFromJson(inner, tools) {
   const args = unwrapArgumentShell(argsOf(parsed))
   const name = inferToolName(args, tools)
   if (name) return { name, arguments: args }
+  noteRestoreReason("无 name 块且无法按 schema 推断工具名")
   return null
 }
 
@@ -1604,7 +1724,11 @@ function filterKnownToolNames(calls, tools) {
   if (!calls.length) return calls
   const names = knownToolNames(tools)
   if (names.size === 0) return calls
-  return calls.filter((c) => names.has(c.name))
+  return calls.filter((c) => {
+    if (names.has(c.name)) return true
+    noteRestoreReason(`名字不在 tools 白名单：${c.name}`)
+    return false
+  })
 }
 
 const LOOSE_PARAM_RE = /<parameter\b([^<>]*)>([\s\S]*?)<\/parameter\s*>/gi
@@ -1685,37 +1809,63 @@ function extractLooseParameterCalls(text, calls, tools) {
  */
 export function extractTextBridgeCalls(input, tools = null) {
   const original = String(input ?? "")
-  let text = original
-  const calls = []
+  const diagnostics = debugEnabled()
+    ? { blocks: countTextBridgeBlocks(original), reasons: new Set() }
+    : null
+  const previousDiagnostics = activeDiagnostics
+  activeDiagnostics = diagnostics
+  try {
+    let text = original
+    const calls = []
 
-  text = extractAttributeToolBlocks(text, calls, tools)
+    text = extractAttributeToolBlocks(text, calls, tools)
 
-  text = extractClosedToolBlocks(text, calls, tools)
+    text = extractClosedToolBlocks(text, calls, tools)
 
-  text = extractUnclosedToolBlocks(text, calls, tools)
+    text = extractUnclosedToolBlocks(text, calls, tools)
 
-  text = extractDsmlInvokes(text, calls, tools)
+    text = extractDsmlInvokes(text, calls, tools)
 
-  text = extractLooseParameterCalls(text, calls, tools)
+    text = extractLooseParameterCalls(text, calls, tools)
 
-  text = text.replace(DSML_ANY_TAG_RE, "")
+    text = text.replace(DSML_ANY_TAG_RE, "")
 
-  text = stripOrphanCloseTags(text)
+    text = stripOrphanCloseTags(text)
 
-  if (calls.length === 0 && text === original) {
-    const bareCall = extractBareJsonToolCall(text, tools)
-    if (bareCall) return { text: "", calls: [bareCall] }
+    const finish = (outText, outCalls) => {
+      if (!diagnostics) return { text: outText, calls: outCalls }
+      if (outCalls.length === 0 && diagnostics.blocks > 0 && diagnostics.reasons.size === 0) {
+        diagnostics.reasons.add("块内容不是可解析的工具调用")
+      }
+      return {
+        text: outText,
+        calls: outCalls,
+        diagnostics: { blocks: diagnostics.blocks, reasons: [...diagnostics.reasons] },
+      }
+    }
+
+    if (calls.length === 0 && text === original) {
+      const bareCall = extractBareJsonToolCall(text, tools)
+      if (bareCall) return finish("", [bareCall])
+      // 整条就是裸 JSON 形状却没被兜底认出来（issue #57 要的理由之一）
+      const trimmed = text.trim()
+      if (trimmed.startsWith("{") && trimmed.endsWith("}")) {
+        noteRestoreReason("无外壳裸 JSON")
+      }
+    }
+
+    const knownCalls = filterKnownToolNames(calls, tools).map((call) => {
+      // 出口统一拆壳（0.20.x parseBridgedToolCalls 口径）：JSON / 属性式 / DSML / classic /
+      // hybrid 全部路径都过一遍 schema 感知拆壳；模型把整个调用对象塞进 arguments 时
+      // 能拆干净（否则下游工具会收到 {name, arguments} 两个意外参数、缺必填参数）。
+      const args = unwrapArgumentShell(call.arguments, schemaHasParamFor(call.name, tools))
+      return args === call.arguments ? call : { ...call, arguments: args }
+    })
+    if (text === original) return finish(original, knownCalls)
+    return finish(text.replace(/\n{3,}/g, "\n\n").replace(/^\s+|\s+$/g, ""), knownCalls)
+  } finally {
+    activeDiagnostics = previousDiagnostics
   }
-
-  const knownCalls = filterKnownToolNames(calls, tools).map((call) => {
-    // 出口统一拆壳（0.20.x parseBridgedToolCalls 口径）：JSON / 属性式 / DSML / classic /
-    // hybrid 全部路径都过一遍 schema 感知拆壳；模型把整个调用对象塞进 arguments 时
-    // 能拆干净（否则下游工具会收到 {name, arguments} 两个意外参数、缺必填参数）。
-    const args = unwrapArgumentShell(call.arguments, schemaHasParamFor(call.name, tools))
-    return args === call.arguments ? call : { ...call, arguments: args }
-  })
-  if (text === original) return { text: original, calls: knownCalls }
-  return { text: text.replace(/\n{3,}/g, "\n\n").replace(/^\s+|\s+$/g, ""), calls: knownCalls }
 }
 
 function openAiToolCalls(calls, startIndex = 0) {
@@ -1745,12 +1895,21 @@ function hasBridgeMarkers(text) {
 export function restoreTextBridgeCompletion(json, tools = null, { dropCalls = false } = {}) {
   if (!json || typeof json !== "object" || !Array.isArray(json.choices)) return json
   let changed = false
-  const choices = json.choices.map((choice) => {
+  const choices = json.choices.map((choice, choiceIndex) => {
     const message = choice && typeof choice === "object" ? choice.message : null
     if (!message || typeof message !== "object") return choice
     if (typeof message.content !== "string") return choice
-    if (!hasBridgeMarkers(message.content)) return choice
-    const { text, calls } = extractTextBridgeCalls(message.content, tools)
+    if (!hasBridgeMarkers(message.content)) {
+      recordTextBridgeDebug("completion", choiceIndex, message.content, {
+        text: message.content,
+        calls: [],
+        diagnostics: { blocks: 0, reasons: [] },
+      })
+      return choice
+    }
+    const restored = extractTextBridgeCalls(message.content, tools)
+    recordTextBridgeDebug("completion", choiceIndex, message.content, restored)
+    const { text, calls } = restored
     if (dropCalls || calls.length === 0) {
       // dropCalls：tool_choice:"none" 时块只从正文剥掉，不生成 tool_calls（finish_reason 保持原样）；
       // 或者块被剥掉了但没有可还原的调用（未知工具名被白名单滤掉）：正文按剥后的给
@@ -2400,6 +2559,10 @@ export function restoreTextBridgeSseStream(body, tools = null, options = {}) {
     const st = state.get(choiceIndex)
     if (!st) return []
     state.delete(choiceIndex)
+    if (st.orig !== null) {
+      // debug 诊断（issue #57）：拿整段原始 content 做一次整段解析，记录块数 / 理由
+      recordTextBridgeDebug("stream", choiceIndex, st.orig, extractTextBridgeCalls(st.orig, tools))
+    }
     const frames = []
     if (st.mode === "undecided") {
       // 整段还在开头缓冲：按整段解析（tool_calls / 文本一次补齐）
@@ -2464,9 +2627,19 @@ export function restoreTextBridgeSseStream(body, tools = null, options = {}) {
       let outCalls = []
       if (piece !== "") {
         if (!st) {
-          st = { mode: "undecided", buffer: "", mid: null, emittedCalls: 0, finishSeen: null, leading: true, tailWs: "" }
+          st = {
+            mode: "undecided",
+            buffer: "",
+            mid: null,
+            emittedCalls: 0,
+            finishSeen: null,
+            leading: true,
+            tailWs: "",
+            orig: debugEnabled() ? "" : null,
+          }
           state.set(choiceIndex, st)
         }
+        if (st.orig !== null) st.orig += piece
         changed = true
         if (st.mode === "undecided") {
           st.buffer += piece
