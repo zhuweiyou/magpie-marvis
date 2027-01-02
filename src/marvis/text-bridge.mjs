@@ -167,6 +167,14 @@ export function prepareTextBridgeRequest(json) {
       flat.push({ ...clone, content: parts.join("\n") })
       continue
     }
+    if (message.role === "assistant" && typeof message.content === "string" && message.content.includes(TC_CLOSE)) {
+      // 历史里残留的 </tool_call>（上一轮模型复读吐的）会教坏下一轮：剥掉再带进去
+      const cleaned = stripOrphanCloseTags(message.content)
+      if (cleaned !== message.content) {
+        flat.push({ ...message, content: cleaned })
+        continue
+      }
+    }
     if (message.role === "tool" || message.role === "function") {
       const body = textOf(message.content).trim()
       flat.push({ role: "user", content: "<tool_result>" + body + "</tool_result>" })
@@ -254,6 +262,35 @@ function callFromJson(inner) {
 function afterQuote(text, pos) {
   const ch = text[pos - 1]
   return ch === "'" || ch === '"' || ch === "`"
+}
+
+/**
+ * 剥掉正文里残留的 </tool_call> 闭合标签。
+ * 2027-01-02 他人反馈：模型退化复读时正文里刷满 </tool_call>；合法块已被
+ * extractClosedToolBlocks 抽走，剩下的闭合标签没有配对开标签，留在正文会被客户端
+ * 原样显示，下一轮还会进历史让模型继续复读（滚雪球）。引号里引用的字面量不剥。
+ */
+function stripOrphanCloseTags(text) {
+  if (!text.includes(TC_CLOSE)) return text
+  let out = ""
+  let pos = 0
+  for (;;) {
+    const i = text.indexOf(TC_CLOSE, pos)
+    if (i < 0) break
+    const before = text[i - 1]
+    const after = text[i + TC_CLOSE.length]
+    const quoted =
+      before === "'" || before === '"' || before === "`" || after === "'" || after === '"' || after === "`"
+    if (!quoted) {
+      out += text.slice(pos, i)
+      pos = i + TC_CLOSE.length
+    } else {
+      out += text.slice(pos, i + TC_CLOSE.length)
+      pos = i + TC_CLOSE.length
+    }
+  }
+  out += text.slice(pos)
+  return out
 }
 
 /**
@@ -458,6 +495,8 @@ export function extractTextBridgeCalls(input) {
   })
 
   text = text.replace(DSML_ANY_TAG_RE, "")
+
+  text = stripOrphanCloseTags(text)
 
   return { text: text.replace(/^\s+|\s+$/g, ""), calls }
 }

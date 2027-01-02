@@ -259,6 +259,42 @@ test("extractTextBridgeCalls：正文里测试代码字符串含多个 <tool_cal
   assert.equal(text, src)
 })
 
+test("extractTextBridgeCalls：合法块尾部重复的 </tool_call> 残留被剥掉（2027-01-02 循环反馈）", () => {
+  const src = '<tool_call>{"name":"Bash","arguments":{"command":"ls"}}</tool_call>' + "</tool_call>".repeat(5)
+  const { text, calls } = extractTextBridgeCalls(src)
+  assert.equal(calls.length, 1)
+  assert.equal(text, "")
+})
+
+test("extractTextBridgeCalls：只有 </tool_call> 重复（没有块）→ text 空、calls 空", () => {
+  const src = "</tool_call>".repeat(5)
+  const { text, calls } = extractTextBridgeCalls(src)
+  assert.equal(calls.length, 0)
+  assert.equal(text, "")
+})
+
+test("extractTextBridgeCalls：正文里的 </tool_call> 残留剥掉，其余正文保留", () => {
+  const src = "先这样。</tool_call>\n</tool_call>后面还有字"
+  const { text, calls } = extractTextBridgeCalls(src)
+  assert.equal(calls.length, 0)
+  assert.equal(text, "先这样。\n后面还有字")
+})
+
+test("prepareTextBridgeRequest：历史 assistant content 里的 </tool_call> 残留被清洗，user 内容不动", () => {
+  const json = {
+    model: MODEL,
+    messages: [
+      { role: "user", content: "hi" },
+      { role: "assistant", content: "好的。</tool_call></tool_call>" },
+      { role: "user", content: "继续 </tool_call>" },
+    ],
+  }
+  const out = prepareTextBridgeRequest(json)
+  assert.equal(out.messages[1].content, "hi")
+  assert.equal(out.messages[2].content, "好的。")
+  assert.equal(out.messages[3].content, "继续 </tool_call>")
+})
+
 test("restoreTextBridgeResponse：流式 SSE 里未闭合 <tool_call> 块也能还原成 tool_calls 帧", async () => {
   const chunk = (delta, finish = null) =>
     JSON.stringify({
